@@ -52,6 +52,14 @@ verified_download() {
         rm -f "$tmp"
         return 1
     fi
+    # shell 脚本再过一道语法校验：marker 为空时也不能只凭首行 #! 就放过，
+    # 语法错误的文件直接丢弃（非 shell 文件不受影响）。
+    if head -n 1 "$tmp" | grep -qE '^#!.*(ba)?sh'; then
+        if ! bash -n "$tmp"; then
+            rm -f "$tmp"
+            return 1
+        fi
+    fi
     mv -f "$tmp" "$dest"
 }
 
@@ -255,6 +263,31 @@ rotate_sub_token() {
     printf '%s' "$token"
 }
 
+# P2-14：域名订阅（sing-box1.conf）与 IP 订阅（sing-box.conf）共用同一 token；
+# 轮换成功后同步更新 sing-box1.conf 里的 token。只在 add_nginx_conf 成功后由
+# 菜单选项 6 调用（失败回滚时不调用，保证两个 conf 的 token 始终一致）；
+# sing-box1.conf 不存在（未配域名订阅）时直接跳过，不报错。恒返回 0。
+sync_domain_sub_token() {
+    local old_token="$1" new_token="$2"
+    local domain_conf="/etc/nginx/conf.d/sing-box1.conf"
+    [ -f "$domain_conf" ] || return 0
+    [ -n "$old_token" ] && [ -n "$new_token" ] || return 0
+    [ "$old_token" = "$new_token" ] && return 0
+    grep -Fq "location = /${old_token} {" "$domain_conf" || return 0
+    cp "$domain_conf" "${domain_conf}.bak.sb"
+    sed -i "s#location = /${old_token} {#location = /${new_token} {#g" "$domain_conf"
+    if nginx -t >/dev/null 2>&1; then
+        nginx -s reload >/dev/null 2>&1 || restart_nginx >/dev/null 2>&1 || true
+        rm -f "${domain_conf}.bak.sb"
+    else
+        cp "${domain_conf}.bak.sb" "$domain_conf" >/dev/null 2>&1
+        rm -f "${domain_conf}.bak.sb"
+        restart_nginx >/dev/null 2>&1 || true
+        yellow "警告：域名订阅 token 同步失败，域名订阅仍用旧 token"
+    fi
+    return 0
+}
+
 to_chinese() {
     local clean_status=$(echo "$1" | sed 's/\x1b\[[0-9;]*m//g')
     [ -z "$clean_status" ] && clean_status="unknown" 
@@ -290,19 +323,24 @@ check_service() {
     fi
 }
 
-# 检查sing-box状态：二进制存在且配置、服务单元齐全才算“已安装”（返回 0）；
-# 二进制存在但配置或服务缺失时返回 1，菜单 1 可进入修复流程；二进制
-# 不存在时返回 2。
+# 检查sing-box状态：0=运行中；1=已安装（配置与服务单元齐全）但未运行；
+# 2=未安装（二进制、配置或服务单元缺失）。1 与 2 必须区分：主菜单 1 在
+# 1 时只启动服务，2 时才走全新安装，否则已装停服会被全量重装并轮换
+# Reality 证书。输出固定一行状态文本（与 to_chinese 的映射一致）。
 check_singbox() {
-    check_service "sing-box" "${work_dir}/${server_name}"
-    local _rc=$?
+    local _out _rc
+    _out=$(check_service "sing-box" "${work_dir}/${server_name}" 2>/dev/null)
+    _rc=$?
     if [ "$_rc" -eq 2 ]; then
+        printf '%s\n' "$_out"
         return 2
     fi
     if [ -d "$conf_dir" ] && [ -f "$config_dir" ] && { [ -f /etc/systemd/system/sing-box.service ] || [ -f /etc/init.d/sing-box ]; }; then
+        printf '%s\n' "$_out"
         return "$_rc"
     fi
-    return 1
+    red "not installed"
+    return 2
 }
 
 # 检查nginx状态
@@ -3392,6 +3430,20 @@ close_port() {
 }
 
 # 下载并安装 sing-box,cloudflared
+# 带 VLESS 加密补丁的构建才能通过的探针：官方版不认 vless 入站的
+# decryption 字段，check 会失败。里面的密钥是固定探测值，不是真密钥。
+_singbox_supports_vless_enc() {
+    local bin="$1" probe rc
+    probe=$(mktemp -d) || return 1
+    cat > "$probe/config.json" <<'EOF'
+{"log":{"level":"error"},"inbounds":[{"type":"vless","tag":"enc-probe","listen":"127.0.0.1","listen_port":10099,"decryption":"mlkem768x25519plus.native.0s.k56IYsyrNpCVyp8vNMadR3Kl5O6eZbjhqVys2lwiSc0uHMxuMegNerfO4yoLakKHtdfLKPm_7d1f4Y8No3uF0w","users":[{"name":"probe","uuid":"00000000-0000-0000-0000-000000000000"}]}]}
+EOF
+    "$bin" check -C "$probe" >/dev/null 2>&1
+    rc=$?
+    rm -rf "$probe"
+    return $rc
+}
+
 install_singbox() {
     clear
     purple "正在安装sing-box中，请稍后..."
@@ -3410,7 +3462,7 @@ install_singbox() {
     mkdir -p "${work_dir}" "${conf_dir}"
     chmod 755 "${work_dir}"
     # 下载sing-box,cloudflared
-    latest_tag=$(curl -fsSL \
+    latest_tag=$(curl -fsSL --connect-timeout 10 --max-time 30 \
     "https://api.github.com/repos/hyp3699/sssssssssssiiii/releases" |
     jq -r '[.[] |
         select(.prerelease==false) |
@@ -3425,7 +3477,7 @@ install_singbox() {
 
 TAR="sing-box-linux-${ARCH}.tar.gz"
 URL="https://github.com/hyp3699/sssssssssssiiii/releases/download/${latest_tag}/${TAR}"
-if ! { curl -fSL -o "${work_dir}/${TAR}" "$URL" && tar -xzf "${work_dir}/${TAR}" -C "${work_dir}" && { [ ! -f "${work_dir}/sing-box-linux-${ARCH}" ] || mv -f "${work_dir}/sing-box-linux-${ARCH}" "${work_dir}/sing-box"; } && chmod +x "${work_dir}/sing-box"; }; then
+if ! { curl -fSL --connect-timeout 15 --max-time 600 -o "${work_dir}/${TAR}" "$URL" && tar -xzf "${work_dir}/${TAR}" -C "${work_dir}" && { [ ! -f "${work_dir}/sing-box-linux-${ARCH}" ] || mv -f "${work_dir}/sing-box-linux-${ARCH}" "${work_dir}/sing-box"; } && chmod +x "${work_dir}/sing-box"; }; then
     rm -f "${work_dir}/${TAR}"
     red "sing-box 下载或解压失败"
     return 1
@@ -3435,20 +3487,59 @@ rm -f "${work_dir}/${TAR}"
         red "sing-box 二进制下载或解压失败，安装中止"
         return 1
     fi
+    # 装后校验：版本必须与本次取到的最新 tag 一致，且必须是带 VLESS 加密
+    # 补丁的仓库编译版（-xhttp-limiter），不能只凭 [ -x ] 和 check -C。
+    # 版本不钉死：tag 由上面从 Releases 取最新非预发布 -xhttp-limiter 得来。
+    local _sb_ver _sb_expect
+    _sb_ver=$("${work_dir}/sing-box" version 2>/dev/null | head -n 1)
+    [ -n "$_sb_ver" ] || { red "sing-box version 无法运行，安装中止"; return 1; }
+    _sb_expect="${latest_tag#v}"
+    _sb_expect="${_sb_expect%%-*}"
+    case "$_sb_ver" in
+        *"$_sb_expect"*) ;;
+        *) red "sing-box 版本不符：期望 ${_sb_expect}（${latest_tag}），实际 ${_sb_ver}，安装中止"; return 1 ;;
+    esac
+    green "sing-box 版本校验通过：${_sb_ver}"
+    if ! _singbox_supports_vless_enc "${work_dir}/sing-box"; then
+        red "该 sing-box 构建不支持 VLESS 加密（decryption 探针未通过），不是仓库的 -xhttp-limiter 编译版，安装中止"
+        return 1
+    fi
 
     chown root:root ${work_dir} && chmod +x ${work_dir}/${server_name}
 
     # 放行端口（先确保 nginx_port 已设定，否则这里放行的是空端口）
     ensure_nginx_port
     allow_port $nginx_port/tcp > /dev/null 2>&1
-    openssl ecparam -genkey -name prime256v1 -out "${work_dir}/private.key"
-    openssl req -new -x509 -days 3650 -key "${work_dir}/private.key" -out "${work_dir}/cert.pem" -subj "/CN=bing.com"
-    fingerprint=$(openssl x509 -noout -fingerprint -sha256 -in "${work_dir}/cert.pem" | cut -d'=' -f2 | sed 's/:/%3A/g')
+    # 已有证书/私钥成对存在时保留：重装不再轮换 Reality 证书，否则已建
+    # 的 Reality 节点全部失效。缺失才生成，openssl 任一步失败即中止，
+    # 不留半成品继续安装。
+    if [ -f "${work_dir}/private.key" ] && [ -f "${work_dir}/cert.pem" ]; then
+        yellow "已存在 Reality 证书，保留不再重新生成"
+    else
+        rm -f "${work_dir}/private.key" "${work_dir}/cert.pem"
+        if ! openssl ecparam -genkey -name prime256v1 -out "${work_dir}/private.key"; then
+            red "生成 Reality 私钥失败，安装中止"
+            rm -f "${work_dir}/private.key" "${work_dir}/cert.pem"
+            return 1
+        fi
+        if ! openssl req -new -x509 -days 3650 -key "${work_dir}/private.key" -out "${work_dir}/cert.pem" -subj "/CN=bing.com"; then
+            red "生成 Reality 证书失败，安装中止"
+            rm -f "${work_dir}/private.key" "${work_dir}/cert.pem"
+            return 1
+        fi
+    fi
+    if ! fingerprint=$(openssl x509 -noout -fingerprint -sha256 -in "${work_dir}/cert.pem" | cut -d'=' -f2 | sed 's/:/%3A/g'); then
+        red "读取 Reality 证书指纹失败，安装中止"
+        return 1
+    fi
+    [ -n "$fingerprint" ] || { red "读取 Reality 证书指纹失败，安装中止"; return 1; }
 
     dns_strategy=$(ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1 && echo "prefer_ipv4" || \
         (ping -c 1 -W 3 2001:4860:4860::8888 >/dev/null 2>&1 && echo "prefer_ipv6" || echo "prefer_ipv4"))
     
-   # 生成配置文件
+   # 生成配置文件：已有文件一律保留（重装不再重写，人工修改不丢失），
+   # 只在文件缺失时才生成全新安装的默认配置。
+if [ ! -f "${config_dir}" ]; then
 cat > "${config_dir}" << EOF
 {
    "http_clients": [
@@ -3508,6 +3599,10 @@ cat > "${config_dir}" << EOF
   }
 }
 EOF
+else
+    yellow "已存在 ${config_dir}，保留不再重写"
+fi
+if [ ! -f "${conf_dir}/outbounds.json" ]; then
 cat > "${conf_dir}/outbounds.json" << EOF
 {
   "outbounds": [
@@ -3544,6 +3639,10 @@ cat > "${conf_dir}/outbounds.json" << EOF
   ]
 }
 EOF
+else
+    yellow "已存在 ${conf_dir}/outbounds.json，保留不再重写"
+fi
+if [ ! -f "${conf_dir}/endpoints.json" ]; then
     cat > "${conf_dir}/endpoints.json" << EOF
 {
   "endpoints": [
@@ -3569,6 +3668,10 @@ EOF
   ]
 }
 EOF
+else
+    yellow "已存在 ${conf_dir}/endpoints.json，保留不再重写"
+fi
+if [ ! -f "${conf_dir}/route.json" ]; then
     cat > "${conf_dir}/route.json" << EOF
 {
   "route": {
@@ -3585,6 +3688,9 @@ EOF
   }
 }
 EOF
+else
+    yellow "已存在 ${conf_dir}/route.json，保留不再重写"
+fi
     # 生成的配置必须先校验通过，否则不要继续启动服务。
     if ! "${work_dir}/sing-box" check -C "${conf_dir}" >/dev/null 2>&1; then
         red "生成的 sing-box 配置校验失败，安装中止"
@@ -3948,7 +4054,23 @@ manage_service() {
     
     # check_service 输出带 ANSI 颜色码，捕获的文本永远比不上裸字符串；
     # 直接用它的退出码：0=运行中，1=未运行，2=未安装。
-    check_service "$service_name" >/dev/null 2>&1
+    # 必须把单元文件路径传进去，否则单元缺失时 check_service 永远
+    # 返回不了 2，“尚未安装”分支就是死代码。
+    local service_file=""
+    if [ -f "/etc/systemd/system/${service_name}.service" ]; then
+        service_file="/etc/systemd/system/${service_name}.service"
+    elif [ -f "/lib/systemd/system/${service_name}.service" ]; then
+        service_file="/lib/systemd/system/${service_name}.service"
+    elif [ -f "/usr/lib/systemd/system/${service_name}.service" ]; then
+        service_file="/usr/lib/systemd/system/${service_name}.service"
+    elif [ -f "/etc/init.d/${service_name}" ]; then
+        service_file="/etc/init.d/${service_name}"
+    elif command_exists systemctl; then
+        service_file="/etc/systemd/system/${service_name}.service"
+    elif command_exists rc-service; then
+        service_file="/etc/init.d/${service_name}"
+    fi
+    check_service "$service_name" "$service_file" >/dev/null 2>&1
     local svc_status=$?
     local rc=1
 
@@ -3973,6 +4095,12 @@ manage_service() {
                 fi
 
                 if [ "$rc" -eq 0 ]; then
+                    # systemctl 返回 0 不等于已在运行，再做一次 is-active 复核。
+                    if command_exists systemctl; then
+                        systemctl is-active --quiet "$service_name" || { red "${service_name} 服务启动后未能进入运行状态\n"; return 1; }
+                    elif command_exists rc-service; then
+                        rc-service "$service_name" status 2>&1 | grep -qE "started|running" || { red "${service_name} 服务启动后未能进入运行状态\n"; return 1; }
+                    fi
                     green "${service_name} 服务已成功启动\n"
                     return 0
                 else
@@ -3987,8 +4115,8 @@ manage_service() {
                 yellow "${service_name} 尚未安装！\n"
                 return 2
             elif [ "$svc_status" -eq 1 ]; then
-                yellow "${service_name} 未运行\n"
-                return 1
+                yellow "${service_name} 未运行（已是停止状态）\n"
+                return 0
             else
                 yellow "正在停止 ${service_name} 服务\n"
                 if command_exists rc-service; then
@@ -4015,6 +4143,14 @@ manage_service() {
                 yellow "${service_name} 尚未安装！\n"
                 return 1
             else
+                # 重启前先做配置预检：配置已损坏时不重启，避免把运行中的
+                # 服务停掉后起不来。
+                if [ "$service_name" = "sing-box" ] && [ -x "${work_dir}/sing-box" ] && [ -d "$conf_dir" ]; then
+                    if ! "${work_dir}/sing-box" check -C "$conf_dir" >/dev/null 2>&1; then
+                        red "sing-box 配置预检失败，取消重启（服务保持原状）\n"
+                        return 1
+                    fi
+                fi
                 yellow "正在重启 ${service_name} 服务\n"
                 if command_exists rc-service; then
                     rc-service "$service_name" restart; rc=$?
@@ -4027,6 +4163,11 @@ manage_service() {
                 fi
 
                 if [ "$rc" -eq 0 ]; then
+                    if command_exists systemctl; then
+                        systemctl is-active --quiet "$service_name" || { red "${service_name} 服务重启后未能进入运行状态\n"; return 1; }
+                    elif command_exists rc-service; then
+                        rc-service "$service_name" status 2>&1 | grep -qE "started|running" || { red "${service_name} 服务重启后未能进入运行状态\n"; return 1; }
+                    fi
                     green "${service_name} 服务已成功重启\n"
                     return 0
                 else
@@ -4086,12 +4227,24 @@ uninstall_singbox() {
        y|Y)
            yellow "正在卸载 sing-box"
            if command_exists rc-service; then
-                rc-service sing-box stop
+                if ! rc-service sing-box stop; then
+                    if rc-service sing-box status >/dev/null 2>&1; then
+                        red "停止 sing-box 服务失败，服务仍在运行，已中止卸载（避免留下孤儿进程）"
+                        return 1
+                    fi
+                    yellow "停止 sing-box 服务时报错，但服务已不在运行，继续卸载"
+                fi
                 rm /etc/init.d/sing-box
                 rc-update del sing-box default
            else
                 
-                systemctl stop "${server_name}"
+                if ! systemctl stop "${server_name}"; then
+                    if systemctl is-active --quiet "${server_name}" 2>/dev/null; then
+                        red "停止 sing-box 服务失败，服务仍在运行，已中止卸载（避免留下孤儿进程）"
+                        return 1
+                    fi
+                    yellow "停止 sing-box 服务时报错，但服务已不在运行，继续卸载"
+                fi
                 systemctl disable "${server_name}"
                 
                 systemctl stop singbox-traffic.service 2>/dev/null || true
@@ -4114,11 +4267,29 @@ uninstall_singbox() {
                 (crontab -l 2>/dev/null | grep -v 'vps-traffic-stat') | crontab - 2>/dev/null || true
                 systemctl daemon-reload || true
             fi
+           # fanout 面板一起卸干净（P2-6）：只清面板自身（服务/二进制/数据/旧菜单/反代 conf/日志），不动 Go 与隧道网络
+           if [ -x "$FANOUT_BIN" ] || [ -d "$FANOUT_WORK_DIR" ] || [ -f "$(fanout_unit_file)" ]; then
+               yellow "正在卸载网页面板 fanout..."
+               if fanout_running; then
+                   fanout_svc_stop || yellow "停止 fanout 服务时报错，下面确认进程是否已退出"
+                   sleep 1
+                   if fanout_running; then
+                       red "fanout 面板进程仍在运行，已中止卸载"
+                       return 1
+                   fi
+               fi
+               rm -f "$(fanout_unit_file)" "${FANOUT_UNIT_DIR}/${FANOUT_UNIT}.service" "${FANOUT_INITD_DIR}/${FANOUT_UNIT}"
+               fanout_svc_daemon_reload
+               rm -f "$FANOUT_BIN" "$FANOUT_OLD_MENU"
+               rm -rf "$FANOUT_WORK_DIR"
+               rm -f "$FANOUT_NGX" "$FANOUT_LOG_FILE"
+           fi
            rm -rf "${work_dir}" || true
            rm -rf /etc/systemd/system/sing-box.service > /dev/null 2>&1
            rm -rf /etc/systemd/system/singbox-traffic.service > /dev/null 2>&1
            rm -rf /etc/nginx/conf.d/sing-box.conf > /dev/null 2>&1
            rm -f /etc/nginx/conf.d/sing-box1.conf
+           rm -f /etc/nginx/conf.d/sing-box.conf.bak*
            rm -rf /etc/nginx/conf.d/singbox_users
            rm -f /etc/systemd/system/nginx.service.d/override.conf
            rmdir /etc/systemd/system/nginx.service.d 2>/dev/null || true
@@ -4144,6 +4315,20 @@ uninstall_singbox() {
                nft delete table ip6 hysteria_nat 2>/dev/null
                save_nft_rules >/dev/null 2>&1 || true
            fi
+           # 清掉 allow_port() 写进 script_input 链的 ScriptManaged 放行规则（P2-6），
+           # 否则卸载后端口仍放行，save_nft_rules 持久化后重启也还在。
+           if command -v nft >/dev/null 2>&1; then
+               local _sb_h
+               for _sb_h in $(nft -a list chain inet filter script_input 2>/dev/null | awk '/comment "ScriptManaged"/ { for (i=1;i<=NF;i++) if ($i=="handle") print $(i+1) }'); do
+                   nft delete rule inet filter script_input handle "$_sb_h" 2>/dev/null || true
+               done
+               for _sb_h in $(nft -a list chain inet filter input 2>/dev/null | awk '/comment "ScriptManaged"/ { for (i=1;i<=NF;i++) if ($i=="handle") print $(i+1) }'); do
+                   nft delete rule inet filter input handle "$_sb_h" 2>/dev/null || true
+               done
+               save_nft_rules >/dev/null 2>&1 || true
+           fi
+           rm -f /etc/sysctl.d/99-sing-box-ping.conf
+           rm -f /etc/hosts.bak.*
            [ -L /usr/bin/sb ] && rm -f /usr/bin/sb
            [ -L /usr/bin/b ] && rm -f /usr/bin/b
            reading "\n是否卸载 Nginx？${green}(卸载请输入 ${yellow}y${re} ${green}回车将跳过卸载Nginx) (y/n): ${re}" choice
@@ -4151,8 +4336,8 @@ uninstall_singbox() {
                 y|Y)
                     stop_nginx
                     manage_packages uninstall nginx
-                    rm -f /etc/nginx/conf.d/sing-box.conf
-                    rm -f /etc/nginx/conf.d/sing-box.conf.bak*
+                    # 用户明确选了卸载 nginx：nginx 全部清理干净
+                    rm -rf /etc/nginx
                     ;;
                  *)
                     yellow "取消卸载Nginx\n\n"
@@ -4267,6 +4452,12 @@ modify_inbound_uuid() {
         rm -f "$config_file.tmp"
         sleep 1
         return 1
+    fi
+    # P0-1：同步更新 per-user 的 -uuid 文件第 2 行，否则随后
+    # refresh_user_subscriptions() 会用旧 UUID 覆盖该用户的订阅凭证。
+    local _uuid_file="$URL_DIR/${username}/${username}-uuid"
+    if [ -f "$_uuid_file" ]; then
+        awk -v uuid="$new_uuid" 'NR==1{print; next} NR==2{print uuid; seen=1; next} {print} END{if(!seen) print uuid}' "$_uuid_file" > "$_uuid_file.tmp" && mv "$_uuid_file.tmp" "$_uuid_file"
     fi
     if [ ! -f "$url_file" ]; then
         red "链接文件不存在：$url_file"
@@ -4421,8 +4612,11 @@ modify_reality_domain() {
         update_sub_file
         refresh_user_subscriptions
     else
-        yellow "对应链接文件不存在：$url_file"
-    fi    
+        red "错误：对应链接文件不存在：$url_file，链接/订阅未更新（配置已修改）"
+        systemctl reload sing-box
+        sleep 1
+        return 1
+    fi
     systemctl reload sing-box
     echo
     green "==============================================="
@@ -5070,6 +5264,7 @@ echo -e " $idx. \033[33m$conf\033[0m \033[36m[$domain]\033[0m"
 		   if add_nginx_conf; then
 		       server_ip=$(get_realip)
 		       sub_token=$(get_sub_token)
+		       sync_domain_sub_token "$_old_tok" "$sub_token"
 		       allow_port $nginx_port/tcp > /dev/null 2>&1
 		       green "新的订阅链接为：http://$server_ip:$nginx_port/$sub_token"
 		   else
@@ -5370,7 +5565,9 @@ def split_url(line):
         if "#" in rest:
             rest, frag = rest.split("#", 1)
         try:
-            raw = base64.b64decode(rest + "=" * (-len(rest) % 4))
+            # P2-16：URL-safe base64（-/_）与无填充形式：先换回标准字符再补填充
+            b64 = rest.translate(str.maketrans("-_", "+/"))
+            raw = base64.b64decode(b64 + "=" * (-len(b64) % 4))
             obj = json.loads(raw.decode("utf-8"))
         except Exception:
             return None
@@ -5409,8 +5606,11 @@ def keys(parsed):
         return (exact, loose)
     scheme, userinfo, host, port, path, query, frag = parsed
     exact = (scheme, host, port, path, tuple(sorted(query)), frag)
-    loose_q = tuple(sorted((k, v) for k, v in query if k != "sni"))
-    loose = (scheme, host, path, loose_q, frag)
+    # P1-1：loose 键忽略 encryption、path（URL path 与 path 查询参数）、
+    # frag（备注），只留 scheme/host + 其余 query 参数；主链接改了这三项后，
+    # 已有用户订阅里的对应行仍能匹配上并更新，而不是被丢弃。
+    loose_q = tuple(sorted((k, v) for k, v in query if k not in ("sni", "encryption", "path")))
+    loose = (scheme, host, loose_q)
     return (exact, loose)
 
 def qt_key(parsed):
@@ -5536,6 +5736,10 @@ for user_dir_name in sorted(os.listdir(url_dir)):
     for old in old_lines:
         parsed = split_url(old)
         if parsed is None:
+            # P2-16：无法解析的行不再静默丢弃，计入 dropped 并告警
+            dropped += 1
+            _scheme = old.split("://", 1)[0] if "://" in old else "?"
+            print(f"警告：用户 {user_dir_name} 的订阅有 1 条无法解析的链接（{_scheme}），已跳过")
             continue
         ex, lo = keys(parsed)
         hit = None
@@ -5595,24 +5799,63 @@ PY
 
 # 更新链接文件里的端口（改端口后调用）：vless/trojan/tuic/hy2/anytls/socks/
 # naive 换 host:port 部分；vmess 解码 JSON 改 port 再编码。
+# P1-7：判断一行链接是否为 CDN / argo(Tunnel) / 临时隧道(QT) 变体行。
+# 变体行的 host 端口恒为 443，改入站端口时必须跳过。识别依据与脚本内既有
+# 约定一致：CDN 备注以 _cdn 结尾（get_inbound_cdn_domain 同款判断），
+# argo 备注含 Tunnel-，QT 备注含「临时隧道」或 QuickTunnel-（qt_key 同款判断）；
+# 中文备注在链接里是 @uri 编码形式，两种都认。
+_sb_is_variant_link() {
+    local line="$1" frag ps rest json
+    case "$line" in
+        vmess://*)
+            rest="${line#vmess://}"
+            rest="${rest%%#*}"
+            json=$(printf '%s' "$rest" | base64 -d 2>/dev/null)
+            [ -n "$json" ] || return 1
+            ps=$(printf '%s' "$json" | jq -r '.ps // empty' 2>/dev/null)
+            case "$ps" in
+                *_cdn|*Tunnel-*|*临时隧道*|*QuickTunnel-*) return 0 ;;
+            esac
+            return 1
+            ;;
+    esac
+    case "$line" in
+        *'#'*) frag="${line##*#}" ;;
+        *) return 1 ;;
+    esac
+    case "$frag" in
+        *_cdn|*Tunnel-*|*QuickTunnel-*|*临时隧道*|*%E4%B8%B4%E6%97%B6%E9%9A%A7%E9%81%93*) return 0 ;;
+    esac
+    return 1
+}
+
 update_url_file_port() {
     local url_file="$1" old_port="$2" new_port="$3"
     local tmp
     [ -f "$url_file" ] || return 1
     tmp=$(mktemp /tmp/sb-port.XXXXXX) || return 1
     while IFS= read -r line || [ -n "$line" ]; do
+        # P1-7：CDN / argo / QT 变体行的 host 端口恒为 443，跳过不改
+        if _sb_is_variant_link "$line"; then
+            printf '%s\n' "$line" >> "$tmp"
+            continue
+        fi
         case "$line" in
             vmess://*)
-                local rest="${line#vmess://}" frag="" json new_json
+                local rest="${line#vmess://}" frag="" json new_json cur_port
                 case "$rest" in
                     *'#'*) frag="#${rest##*#}"; rest="${rest%%#*}" ;;
                 esac
                 json=$(printf '%s' "$rest" | base64 -d 2>/dev/null)
                 if [ -n "$json" ]; then
-                    new_json=$(printf '%s' "$json" | jq --argjson p "$new_port" '.port = ($p | tostring)' 2>/dev/null)
-                    if [ -n "$new_json" ]; then
-                        printf 'vmess://%s%s\n' "$(printf '%s' "$new_json" | base64 -w0)" "$frag" >> "$tmp"
-                        continue
+                    cur_port=$(printf '%s' "$json" | jq -r '.port // empty' 2>/dev/null)
+                    # 只改直连行：当前 port 等于旧端口才换
+                    if [ "$cur_port" = "$old_port" ]; then
+                        new_json=$(printf '%s' "$json" | jq --argjson p "$new_port" '.port = ($p | tostring)' 2>/dev/null)
+                        if [ -n "$new_json" ]; then
+                            printf 'vmess://%s%s\n' "$(printf '%s' "$new_json" | base64 -w0)" "$frag" >> "$tmp"
+                            continue
+                        fi
                     fi
                 fi
                 printf '%s\n' "$line" >> "$tmp"
@@ -5654,7 +5897,8 @@ delete_v2ray_api_user() {
     local tmp="${config}.tmp"
     [ -n "$username" ] || return 0
     [ -f "$config" ] || return 0
-    jq --arg username "$username" '.experimental.v2ray_api.stats.users |= map(select(. != $username))' "$config" > "$tmp" || {
+    # P2-17：stats.users 为 null 时无事可做，返回成功；真正的 jq 失败仍返回非零。
+    jq --arg username "$username" '.experimental.v2ray_api.stats.users |= (. // [] | map(select(. != $username)))' "$config" > "$tmp" || {
         rm -f "$tmp"
         return 1
     }
@@ -5695,13 +5939,6 @@ enable_ws_cdn() {
         vless-ws|vmess-ws|vless-xhttp|xhttp-udp-tls)
             if [ -z "$uuid" ]; then
                 red "无法读取 UUID"
-                sleep 1
-                return 1
-            fi
-            ;;
-        trojan-ws)
-            if [ -z "$password" ]; then
-                red "无法读取 Trojan 密码"
                 sleep 1
                 return 1
             fi
@@ -5799,9 +6036,6 @@ fi
             vmess_json="{ \"v\": \"2\", \"ps\": \"${node_remark_cdn}\", \"add\": \"${CFIP}\", \"port\": \"443\", \"id\": \"${uuid}\", \"aid\": \"0\", \"encryption\": \"auto\", \"net\": \"ws\", \"type\": \"auto\", \"host\": \"${domain}\", \"path\": \"${ws_path}?ed=2048\", \"tls\": \"tls\", \"sni\": \"${domain}\", \"alpn\": \"\", \"fp\": \"firefox\", \"allowInsecure\": false }"
             cdn_url="vmess://$(printf '%s' "$vmess_json" | base64 -w0)"
             ;;
-        trojan-ws)
-            cdn_url="trojan://${password}@${CFIP}:443?ed=2048&eh=Sec-WebSocket-Protocol&security=tls&sni=${domain}&type=ws&host=${domain}&path=${ws_path}?ed=2048#${node_remark_enc}"
-            ;;
 		vless-xhttp|xhttp-udp-tls)
             cdn_url="vless://${uuid}@${CFIP}:443?encryption=none&security=tls&sni=${domain}&type=xhttp&host=${domain}&path=${ws_path}#${node_remark_enc}"
             ;;
@@ -5856,6 +6090,22 @@ enable_ws_argo() {
         ws_path="/"
     fi
     [[ "$ws_path" != /* ]] && ws_path="/$ws_path"
+    # P1-17：先校验 UUID 非空再建 Tunnel 路由（与 enable_ws_cdn 的顺序一致），
+    # 校验失败直接返回，不留下孤儿隧道路由；不支持的类型也在建路由前拒绝。
+    case "$inbound_type" in
+        vless-ws|vmess-ws|vless-xhttp|xhttp-udp-tls)
+            if [ -z "$uuid" ]; then
+                red "未获取到 UUID！"
+                read -rp "按回车返回..." _
+                return 1
+            fi
+            ;;
+        *)
+            red "当前入站类型不支持 Tunnel：${inbound_type}"
+            read -rp "按回车返回..." _
+            return 1
+            ;;
+    esac
     skyblue "正在添加 Cloudflare Tunnel..."
     green "当前入站：${inbound_type}-${inbound_number}"
     green "本地端口：${origin_port}"
@@ -5877,41 +6127,16 @@ enable_ws_argo() {
     fi
     case "$inbound_type" in
         vless-ws)
-            if [ -z "$uuid" ]; then
-                red "未获取到 UUID！"
-                read -rp "按回车返回..." _
-                return 1
-            fi
             node_remark="${isp}Tunnel-vless-ws"
             node_remark_enc=$(echo -n "$node_remark" | jq -sRr @uri)
             argo_url="vless://${uuid}@${CFIP}:443?ed=2048&eh=Sec-WebSocket-Protocol&encryption=none&security=tls&sni=${domain}&type=ws&host=${domain}&path=${ws_path}?ed=2048#${node_remark_enc}"
             ;;
         vmess-ws)
-            if [ -z "$uuid" ]; then
-                red "未获取到 UUID！"
-                read -rp "按回车返回..." _
-                return 1
-            fi
             node_remark="${isp}Tunnel-vmess-ws"
             VMESS="{ \"v\": \"2\", \"ps\": \"${node_remark}\", \"add\": \"${CFIP}\", \"port\": \"443\", \"id\": \"${uuid}\", \"aid\": \"0\", \"encryption\": \"auto\", \"net\": \"ws\", \"type\": \"auto\", \"host\": \"${domain}\", \"path\": \"${ws_path}?ed=2048\", \"tls\": \"tls\", \"sni\": \"${domain}\", \"alpn\": \"\", \"fp\": \"firefox\", \"allowInsecure\": false }"
             argo_url="vmess://$(echo -n "$VMESS" | base64 -w0)"
             ;;
-        trojan-ws)
-            if [ -z "$password" ]; then
-                red "未获取到 Trojan password！"
-                read -rp "按回车返回..." _
-                return 1
-            fi
-            node_remark="${isp}Tunnel-trojan-ws"
-            node_remark_enc=$(echo -n "$node_remark" | jq -sRr @uri)
-            argo_url="trojan://${password}@${CFIP}:443?ed=2048&eh=Sec-WebSocket-Protocol&security=tls&sni=${domain}&type=ws&host=${domain}&path=${ws_path}?ed=2048#${node_remark_enc}"
-            ;;
 	  vless-xhttp|xhttp-udp-tls)
-            if [ -z "$uuid" ]; then
-                red "未获取到 UUID！"
-                read -rp "按回车返回..." _
-                return 1
-            fi
             node_remark="${isp}Tunnel-vless-xhttp"
             node_remark_enc=$(echo -n "$node_remark" | jq -sRr @uri)
             argo_url="vless://${uuid}@${CFIP}:443?encryption=none&security=tls&sni=${domain}&type=xhttp&alpn=h3&host=${domain}&path=${ws_path}#${node_remark_enc}"
@@ -5925,7 +6150,7 @@ enable_ws_argo() {
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     mkdir -p "$URL_DIR"
     if [ -f "$url_file" ]; then
-        sed -i '/Tunnel-vless-ws\|Tunnel-vmess-ws\|Tunnel-vless-xhttp\|Tunnel-trojan-ws/d' "$url_file"
+        sed -i '/Tunnel-vless-ws\|Tunnel-vmess-ws\|Tunnel-vless-xhttp/d' "$url_file"
     fi
     echo "$argo_url" >> "$url_file"
     update_sub_file
@@ -6046,8 +6271,6 @@ qt_refresh_url() {
         vmess-ws)
             local vm="{ \"v\": \"2\", \"ps\": \"${node_remark}\", \"add\": \"${CFIP}\", \"port\": \"443\", \"id\": \"${uuid}\", \"aid\": \"0\", \"encryption\": \"auto\", \"net\": \"ws\", \"type\": \"auto\", \"host\": \"${domain}\", \"path\": \"${ws_path}?ed=2048\", \"tls\": \"tls\", \"sni\": \"${domain}\", \"alpn\": \"\", \"fp\": \"firefox\", \"allowInsecure\": false }"
             qt_url="vmess://$(printf '%s' "$vm" | base64 -w0)" ;;
-        trojan-ws)
-            qt_url="trojan://${password}@${CFIP}:443?ed=2048&eh=Sec-WebSocket-Protocol&security=tls&sni=${domain}&type=ws&host=${domain}&path=${ws_path}?ed=2048#${node_remark_enc}" ;;
         vless-xhttp)
             qt_url="vless://${uuid}@${CFIP}:443?encryption=none&security=tls&sni=${domain}&type=xhttp&host=${domain}&path=${ws_path}#${node_remark_enc}" ;;
         *) red "不支持的入站类型: ${inbound_type}"; return 1 ;;
@@ -6448,7 +6671,7 @@ get_inbound_cdn_domain() {
     local _sni=""
     [ -f "$url_file" ] || return 1
     case "$inbound_type" in
-        vless-ws|trojan-ws|vless-xhttp|xhttp-udp-tls)
+        vless-ws|vless-xhttp|xhttp-udp-tls)
             # 只认 CDN 链接（备注以 _cdn 结尾）。直接链接的 sni 是证书域名、
             # Tunnel 链接的 sni 是隧道域名，都不能当 CDN 域名去删 DNS。
             line=$(grep -E '_cdn$' "$url_file" | tail -n 1)
@@ -6544,7 +6767,14 @@ modify_inbound_port() {
         purge_port_rules "$old_port" >/dev/null 2>&1 || true
         save_nft_rules 2>/dev/null || true
     fi
-    update_url_file_port "$URL_DIR/${inbound_type}-${inbound_number}.txt" "$old_port" "$new_port"
+    if ! update_url_file_port "$URL_DIR/${inbound_type}-${inbound_number}.txt" "$old_port" "$new_port"; then
+        red "错误：链接文件不存在或更新失败，链接/订阅未更新（端口配置已修改）"
+        if ! systemctl reload sing-box; then
+            red "端口已修改，但 sing-box 重载失败，请检查配置"
+        fi
+        sleep 1
+        return 1
+    fi
     update_sub_file
     refresh_user_subscriptions
     if ! systemctl reload sing-box; then
@@ -6750,6 +6980,7 @@ local input_username="${1:-}"
 local input_uuid="${2:-}"
 local input_path="${3:-}"
 local central_mode="${4:-}"
+local preset_selected="${5:-}"
 
 local username
 local uuid
@@ -6764,7 +6995,7 @@ if [[ -n "$input_path" ]]; then
     if [[ ! "$input_path" =~ ^/[^[:space:]]*$ || "$input_path" == *"}"* ]]; then
         red "订阅路径格式无效：必须以 / 开头，且不能包含空格或 }"
         sleep 1
-        return
+        return 1
     fi
 fi
 
@@ -6784,12 +7015,12 @@ if [[ "$need_ssl_init" -eq 1 ]]; then
     if ! check_and_issue_ssl ""; then
         red "证书准备失败，无法继续添加用户。"
         sleep 2
-        return
+        return 1
     fi
     if [[ -z "$domain" || -z "$cert_file" || -z "$key_file" ]]; then
         red "未获取到有效的域名/IP或证书路径，取消添加用户。"
         sleep 2
-        return
+        return 1
     fi
 
     echo
@@ -6840,7 +7071,7 @@ NGINX_EOF
         rm -f "$NGINX_MAIN_CONF"
         red "Nginx 主配置文件生成失败，语法检查未通过！"
         sleep 2
-        return
+        return 1
     fi
     systemctl restart nginx >/dev/null 2>&1
 fi
@@ -7035,10 +7266,33 @@ shopt -u nullglob
 if [ ${#entries[@]} -eq 0 ]; then
     yellow "暂无可用入站"
     sleep 1
-    return
+    return 1
 fi
 local selected=()
-if [[ -n "$central_mode" ]]; then
+if [[ -n "$preset_selected" ]]; then
+    # P2-15：重新添加协议时默认恢复原协议集合，不让用户重新手选而漏选；
+    # 只保留仍存在的入站，全部失效时报错，由调用方恢复原用户。
+    local _pe _e _matched=0 _total=0
+    while IFS= read -r _pe; do
+        [ -n "$_pe" ] || continue
+        _total=$((_total + 1))
+        for _e in "${entries[@]}"; do
+            if [ "$_e" = "$_pe" ]; then
+                selected+=("$_e")
+                _matched=$((_matched + 1))
+                break
+            fi
+        done
+    done <<< "$preset_selected"
+    if [ "${#selected[@]}" -eq 0 ]; then
+        red "预设的协议入站已不存在，无法恢复原协议集合"
+        sleep 1
+        return 1
+    fi
+    if [ "$_matched" -ne "$_total" ]; then
+        yellow "警告：原协议集合中有 $((_total - _matched)) 个入站已不存在，仅恢复剩余协议"
+    fi
+elif [[ -n "$central_mode" ]]; then
     selected=("${entries[@]}")
 else
     echo
@@ -7046,7 +7300,7 @@ else
     green "输入 0 返回"
     echo
     read -rp "请选择: " choice
-    [ "$choice" = "0" ] && return
+    [ "$choice" = "0" ] && return 1
     [ -z "$choice" ] && continue
     local invalid=0
     for n in $choice; do
@@ -7105,6 +7359,26 @@ nginx_user_conf_dir = os.environ["NGINX_USER_CONF_DIR"]
 force_overwrite = os.environ.get("FORCE_OVERWRITE", "0") == "1"
 central_mode = os.environ.get("CENTRAL_MODE", "").strip() != ""
 input_path = os.environ.get("INPUT_PATH", "").strip()
+# P1-11：调用方传入的 input_path 也要查重（与 generate_sub_path 同一规则），
+# 冲突时直接报错退出，不直接使用。
+if input_path:
+    _taken = False
+    if os.path.isdir(nginx_user_conf_dir):
+        for _name in os.listdir(nginx_user_conf_dir):
+            if not _name.endswith(".conf"):
+                continue
+            _p = os.path.join(nginx_user_conf_dir, _name)
+            if not os.path.isfile(_p):
+                continue
+            try:
+                with open(_p, "r", encoding="utf-8", errors="ignore") as _f:
+                    if f"location = {input_path}" in _f.read():
+                        _taken = True
+                        break
+            except Exception:
+                continue
+    if _taken:
+        raise RuntimeError(f"订阅路径已被占用: {input_path}")
 user_dir = os.path.join(url_dir, username)
 if force_overwrite and os.path.isdir(user_dir):
     import shutil
@@ -7115,6 +7389,16 @@ os.chmod(user_dir, 0o755)
 uuid_file = os.path.join(user_dir, f"{username}-uuid")
 links_file = os.path.join(user_dir, username)
 sub_file = os.path.join(user_dir, f"{username}-sub")
+
+# P1-11：快照用户文件（写 uuid 文件之前），nginx -t / reload 失败时回滚用。
+_pre_files = {}
+for _pf in (uuid_file, links_file, sub_file, os.path.join(user_dir, f"{username}-path"),
+            os.path.join(nginx_user_conf_dir, f"{username}.conf")):
+    try:
+        with open(_pf, "rb") as _f:
+            _pre_files[_pf] = _f.read()
+    except Exception:
+        _pre_files[_pf] = None
 
 with open(uuid_file, "w", encoding="utf-8") as f:
     f.write(f"{username}\n{user_uuid}\n")
@@ -7189,6 +7473,13 @@ def add_user_to_config(path, tag):
                 new_user["uuid"] = user_uuid
             if inbound.get("type") == "tuic":
                 new_user["password"] = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(24))
+            if inbound.get("type") in ("socks", "naive", "http"):
+                # P2-11：socks/naive/http 用户需要 username/password 凭证。
+                new_user["username"] = username
+                new_user["password"] = user_uuid
+            if len(new_user) == 1:
+                # P2-11：无法确定凭证字段时报错不写，不生成没有任何凭证字段的用户。
+                raise RuntimeError(f"无法为入站类型 {inbound.get('type')} 确定凭证字段，拒绝写入空凭证用户")
                 user_password = new_user["password"]
         users.append(new_user)
     # ==============================================================================
@@ -7258,21 +7549,14 @@ def is_valid_connection(line, inbound_type):
             except Exception:
                 raw = base64.b64decode(encoded)
             obj = json.loads(raw.decode("utf-8"))
-            host = str(obj.get("add", "")).strip()
-            sni = str(obj.get("sni", "")).strip()
-            if has_ip_address(host) and not sni:
-                return False
+            # P2-10：纯 IP 无 SNI 的链接也允许进入新用户订阅（直连 IP 明文/自签 TLS 节点），不再静默丢弃。
             return True
         except Exception:
             return False
     if protocol in ("vless", "trojan"):
         try:
             parsed = urllib.parse.urlsplit(line)
-            host = parsed.hostname or ""
-            query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-            sni = query.get("sni", [""])[0].strip()
-            if has_ip_address(host) and not sni:
-                return False
+            # P2-10：同上，纯 IP 无 SNI 也放行；Reality 链接带 sni，不受影响。
             return True
         except Exception:
             return False
@@ -7315,6 +7599,51 @@ def copy_links(inbound_type, inbound_tag):
             out.write(replace_link(line, protocol) + "\n")
             count += 1
     return count
+
+# P1-11：快照本次将改动的入站/主配置文件，nginx -t / reload 失败时回滚，避免半建成用户。
+# （用户文件快照 _pre_files 已在写 uuid 文件之前完成。）
+_pre_configs = {}
+for _item in selected:
+    _pp = _item.split("|", 2)[0]
+    if _pp not in _pre_configs:
+        try:
+            with open(_pp, "rb") as _f:
+                _pre_configs[_pp] = _f.read()
+        except Exception:
+            _pre_configs[_pp] = None
+try:
+    with open(main_config, "rb") as _f:
+        _pre_configs[main_config] = _f.read()
+except Exception:
+    _pre_configs[main_config] = None
+def rollback_user():
+    for _pp, _data in _pre_configs.items():
+        try:
+            if _data is None:
+                if os.path.exists(_pp):
+                    os.unlink(_pp)
+            else:
+                with open(_pp, "wb") as _f:
+                    _f.write(_data)
+        except Exception:
+            pass
+    for _pf, _data in _pre_files.items():
+        try:
+            if _data is None:
+                if os.path.exists(_pf):
+                    os.unlink(_pf)
+            else:
+                with open(_pf, "wb") as _f:
+                    _f.write(_data)
+        except Exception:
+            pass
+    try:
+        # 用户目录若是本次新建且已清空，顺手删掉，恢复到加用户之前的状态；
+        # 目录非空时 rmdir 失败即保留，不动既有文件。
+        if os.path.isdir(user_dir):
+            os.rmdir(user_dir)
+    except Exception:
+        pass
 
 for item in selected:
     parts = item.split("|", 2)
@@ -7461,11 +7790,8 @@ proxy_cache_bypass 1;
     )
 
     if result.returncode != 0:
-        try:
-            os.unlink(nginx_conf)
-        except Exception:
-            pass
-        raise RuntimeError("Nginx 配置语法检查失败")
+        rollback_user()
+        raise RuntimeError("Nginx 配置语法检查失败，已回滚本次添加")
 
 if not central_mode:
     result = subprocess.run(
@@ -7474,7 +7800,8 @@ if not central_mode:
         stderr=subprocess.DEVNULL
     )
     if result.returncode != 0:
-        raise RuntimeError("Nginx reload 失败")
+        rollback_user()
+        raise RuntimeError("Nginx reload 失败，已回滚本次添加")
 PY
 local result=$?
 if [ "$result" -eq 0 ]; then
@@ -7498,6 +7825,14 @@ local current_domain current_port
 current_domain=$(grep -iE '^\s*server_name\s+' "$NGINX_MAIN_CONF" 2>/dev/null | head -n 1 | awk '{print $2}' | tr -d ';')
 current_port=$(grep -iE '^\s*listen\s+' "$NGINX_MAIN_CONF" 2>/dev/null | head -n 1 | awk '{print $2}' | tr -d ';')
 
+# P2-11：先重载，失败则报错返回，不报“用户创建成功”。
+if systemctl is-active --quiet sing-box; then
+    if ! systemctl reload sing-box >/dev/null 2>&1; then
+        red "用户创建失败：sing-box 重载失败，配置未生效"
+        sleep 2
+        return 1
+    fi
+fi
 green "用户创建成功"
 echo
 green "用户名：$username"
@@ -7512,15 +7847,12 @@ fi
 green "用户目录：$URL_DIR/$username"
 green "订阅文件：$URL_DIR/$username/$username-sub"
 echo
-if systemctl is-active --quiet sing-box; then
-systemctl reload sing-box >/dev/null 2>&1 || true
-fi
 read -rp "按回车返回..." _
 return
 else
 red "用户创建失败"
 sleep 2
-return
+return 1
 fi
 done
 }
@@ -7595,12 +7927,11 @@ add_inbound() {
     xray_xhttp_reality=$(get_available_port)
     vless_ws_port=$(get_available_port)
     vmess_ws_port=$(get_available_port)
-    trojan_ws_port=$(get_available_port)
     tuic_pass2=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)
-    # 同一次调用内 16 个端口在命令替换子 shell 里分配，used_ports 数组
+    # 同一次调用内 15 个端口在命令替换子 shell 里分配，used_ports 数组
     # 不会跨调用持久化；这里做一次批内去重，避免两个入站拿到同一端口。
     local _seen_ports="" _pn _pv
-    for _pn in tuic_port socks_port anytls_port xtls_reality vless_tcp_tls anytls_reality naive_port h2_reality hy2_port grpc_reality xhttp_port xhttp_udptls_port xray_xhttp_reality vless_ws_port vmess_ws_port trojan_ws_port; do
+    for _pn in tuic_port socks_port anytls_port xtls_reality vless_tcp_tls anytls_reality naive_port h2_reality hy2_port grpc_reality xhttp_port xhttp_udptls_port xray_xhttp_reality vless_ws_port vmess_ws_port; do
         _pv="${!_pn}"
         while [[ " $_seen_ports " == *" $_pv "* ]] || port_is_used "$_pv" tcp || port_is_used "$_pv" udp; do
             _pv=$(get_available_port)
@@ -8049,6 +8380,9 @@ EOF
   ]
 }
 EOF
+    # 策略（P1-6）：无 TLS 节点默认不放行端口，只有 socks5 放行；
+    # vless-xhttp / vmess-ws / vless-ws（无 TLS 时）均不调 allow_port。
+    allow_port "$socks_port/tcp" >/dev/null 2>&1
 	node_remark="${isp}socks_port"
 	node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
 	add_v2ray_api_user "socks${inbound_number}"
@@ -8170,6 +8504,7 @@ EOF
     else
         url="vless://${uuid}@${server_ip}:${xhttp_port}?encryption=none&security=none&type=xhttp&path=${xhttp_path}#${node_remark_enc}"
     fi
+    # 策略（P1-6）：本分支不调 allow_port；无 TLS 节点默认不放行端口，只有 socks5 放行。
     add_v2ray_api_user "vless-xhttp-user${inbound_number}"
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
@@ -8394,6 +8729,7 @@ EOF
         VMESS="{ \"v\": \"2\", \"ps\": \"${vmess_remark}\", \"add\": \"${server_ip}\", \"port\": \"${vmess_ws_port}\", \"id\": \"${uuid}\", \"aid\": \"0\", \"encryption\": \"auto\", \"net\": \"ws\", \"type\": \"auto\", \"path\": \"${vmess_path}\" }"
     fi
     url="vmess://$(echo -n "$VMESS" | base64 -w0)"
+    # 策略（P1-6）：本分支不调 allow_port；无 TLS 节点默认不放行端口，只有 socks5 放行。
     add_v2ray_api_user "vmess-ws-user${inbound_number}"
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file" 
@@ -8454,6 +8790,7 @@ EOF
     else
     url="vless://${uuid}@${server_ip}:${vless_ws_port}?ed=2048&eh=Sec-WebSocket-Protocol&encryption=none&security=none&type=ws&path=${vless_path}?ed=2048#${vless_remark_enc}"
     fi
+    # 策略（P1-6）：本分支不调 allow_port；无 TLS 节点默认不放行端口，只有 socks5 放行。
     add_v2ray_api_user "vless-ws-user${inbound_number}"
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
@@ -9160,7 +9497,7 @@ manage_single_inbound() {
                     _mi_add yellow obfs "混淆（未开启）"
                 fi
                 ;;
-            vless-ws|vmess-ws|trojan-ws|vless-xhttp|xhttp-udp-tls)
+            vless-ws|vmess-ws|vless-xhttp|xhttp-udp-tls)
                 if [ "$qt_dedicated" = "1" ]; then
                     case "$inbound_type" in
                         vmess-ws|vless-ws|vless-xhttp) _mi_add green switch "切换协议（VMess / VLESS）" ;;
@@ -9404,8 +9741,73 @@ echo
         sleep 1
         continue
     fi
-	delete_user "$old_username" 1 1
-    add_user_menu "$old_username" "$old_uuid" "$old_path"
+    # P2-15：重加前备份用户协议归属与相关文件；默认恢复原协议集合；
+    # 重加失败时恢复原用户。
+    if ! [[ "$old_username" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        red "用户名格式无效，无法重新添加协议"
+        sleep 1
+        continue
+    fi
+    local readd_backup="/tmp/sb-readd-${old_username}"
+    local readd_preset=""
+    rm -rf "$readd_backup"
+    mkdir -p "$readd_backup/conf"
+    cp -a "$CONF_DIR"/*.json "$readd_backup/conf/" 2>/dev/null
+    if [ -d "/etc/sing-box/url/$old_username" ]; then
+        cp -a "/etc/sing-box/url/$old_username" "$readd_backup/userdir" 2>/dev/null
+    fi
+    if [ -f "/etc/nginx/conf.d/singbox_users/$old_username.conf" ]; then
+        cp -a "/etc/nginx/conf.d/singbox_users/$old_username.conf" "$readd_backup/" 2>/dev/null
+    fi
+    readd_preset=$(python3 - "$CONF_DIR" "$old_username" <<'PY'
+import json
+import sys
+from pathlib import Path
+conf_dir = Path(sys.argv[1])
+username = sys.argv[2]
+for fn in sorted(conf_dir.glob("*.json")):
+    if fn.name in ("config.json", "cloudflared.json"):
+        continue
+    try:
+        data = json.loads(fn.read_text(encoding="utf-8"))
+    except Exception:
+        continue
+    for inbound in data.get("inbounds", []):
+        if not isinstance(inbound, dict):
+            continue
+        for user in inbound.get("users", []):
+            if isinstance(user, dict) and user.get("name") == username:
+                print(f"{fn}|{inbound.get('type', '')}|{inbound.get('tag', '')}")
+                break
+PY
+)
+    if ! delete_user "$old_username" 1 1; then
+        red "删除旧用户失败，未重新添加，已保留原用户"
+        rm -rf "$readd_backup"
+        sleep 1
+        continue
+    fi
+    if add_user_menu "$old_username" "$old_uuid" "$old_path" "" "$readd_preset"; then
+        rm -rf "$readd_backup"
+        green "协议已按原集合恢复"
+    else
+        red "重新添加协议失败，正在恢复原用户..."
+        cp -a "$readd_backup/conf/"*.json "$CONF_DIR/" 2>/dev/null
+        if [ -d "$readd_backup/userdir" ]; then
+            rm -rf "/etc/sing-box/url/$old_username"
+            cp -a "$readd_backup/userdir" "/etc/sing-box/url/$old_username" 2>/dev/null
+        fi
+        if [ -f "$readd_backup/$old_username.conf" ]; then
+            cp -a "$readd_backup/$old_username.conf" "/etc/nginx/conf.d/singbox_users/" 2>/dev/null
+        fi
+        systemctl reload sing-box >/dev/null 2>&1 || red "警告：恢复后 sing-box 重载失败，请手动检查"
+        if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+            systemctl reload nginx >/dev/null 2>&1 || red "警告：恢复后 nginx 重载失败，请手动检查"
+        fi
+        rm -rf "$readd_backup"
+        red "已恢复原用户（原协议集合），请检查后重试"
+        sleep 1
+    fi
     ;;
         0)
         return
@@ -9579,7 +9981,7 @@ delete_inbound() {
         return 1
     fi
 	case "$inbound_type" in
-    vless-ws|vmess-ws|trojan-ws|vless-xhttp|xhttp-udp-tls)
+    vless-ws|vmess-ws|vless-xhttp|xhttp-udp-tls)
         cdn_domain=$(get_inbound_cdn_domain "$inbound_type" "$inbound_number")
         if [[ -n "$cdn_domain" ]]; then
             reading "检测到此入站存在 CDN：${cdn_domain}，是否同时删除 CDN 回源规则和 DNS 记录？(y/N): " delete_cdn
@@ -9613,13 +10015,24 @@ delete_inbound() {
         purge_port_rules "$inbound_port"
         save_nft_rules 2>/dev/null || true
     fi
-    if [ -n "$v2ray_api_user" ]; then
-    reset_v2ray_api_user_stats "$v2ray_api_user"
-    delete_v2ray_api_user "$v2ray_api_user"
-    if ! delete_user_traffic_data "$v2ray_api_user"; then
-        red "警告：${v2ray_api_user} 的流量数据清理失败"
+    # P1-10：清理入站内全部用户的流量/限速/v2ray 数据，不只首用户。
+    local _inbound_users=""
+    if command -v jq >/dev/null 2>&1; then
+        _inbound_users=$(jq -r '.inbounds[]?.users[]? | select(type == "object") | .name // empty' "$config_file" 2>/dev/null | sort -u | tr '\n' ' ')
     fi
+    if [ -z "${_inbound_users// }" ] && [ -n "$v2ray_api_user" ]; then
+        _inbound_users="$v2ray_api_user"
     fi
+    local _u
+    for _u in $_inbound_users; do
+        reset_v2ray_api_user_stats "$_u"
+        if ! delete_v2ray_api_user "$_u"; then
+            red "警告：${_u} 的 v2ray 统计名单清理失败"
+        fi
+        if ! delete_user_traffic_data "$_u"; then
+            red "警告：${_u} 的流量数据清理失败"
+        fi
+    done
 	rm -f "$config_file"
     rm -f "$url_file"
     update_sub_file
@@ -9686,6 +10099,43 @@ def atomic_write(path, data):
     tmp.replace(path)
 deleted_from_inbounds = 0
 write_failures = []
+# P2-9：快照本次将改动的文件与用户目录，写失败时回滚，避免半删状态。
+_backup = {}
+def _snap(p):
+    try:
+        _backup[str(p)] = Path(p).read_bytes()
+    except Exception:
+        _backup[str(p)] = None
+for _fn in sorted(conf_dir.glob("*.json")):
+    _snap(_fn)
+_snap(traffic_state)
+_snap(limit_dir / f"{username}.json")
+_nginx_conf = Path("/etc/nginx/conf.d/singbox_users") / f"{username}.conf"
+_snap(_nginx_conf)
+_user_backup = None
+_user_dir = url_dir / username
+if _user_dir.exists() and _user_dir.is_dir():
+    import tempfile
+    _user_backup = Path(tempfile.mkdtemp(prefix="sb-deluser-")) / username
+    shutil.copytree(_user_dir, _user_backup)
+def _rollback():
+    for _p, _data in _backup.items():
+        try:
+            _pp = Path(_p)
+            if _data is None:
+                if _pp.exists():
+                    _pp.unlink()
+            else:
+                _pp.write_bytes(_data)
+        except Exception:
+            pass
+    try:
+        if _user_backup is not None and _user_backup.exists():
+            if _user_dir.exists():
+                shutil.rmtree(_user_dir)
+            shutil.copytree(_user_backup, _user_dir)
+    except Exception:
+        pass
 for fn in sorted(conf_dir.glob("*.json")):
     if fn.name == "config.json":
         continue
@@ -9785,14 +10235,38 @@ except Exception:
     write_failures.append(str(nginx_conf))
 if write_failures:
     print("写入失败: " + ", ".join(write_failures), file=sys.stderr)
+    _rollback()
+    if _user_backup is not None:
+        print(f"已回滚本次删除；用户目录备份在 {_user_backup}，若仍有残留请手动检查配置与用户目录", file=sys.stderr)
+    else:
+        print("已回滚本次删除；若仍有残留请手动检查配置与用户目录", file=sys.stderr)
+else:
+    if _user_backup is not None:
+        shutil.rmtree(_user_backup.parent, ignore_errors=True)
 print(deleted_from_inbounds)
 sys.exit(1 if write_failures else 0)
 PY
     local result=$?
     if [ "$result" -ne 0 ]; then
-        red "删除用户失败"
+        red "删除用户失败（已尝试回滚；若仍有残留请手动检查配置与用户目录）"
+        # P2-9：失败后也要重载，让运行态与文件一致。
+        systemctl reload sing-box >/dev/null 2>&1 || red "警告：sing-box 重载失败，请手动检查"
+        if command -v nginx >/dev/null 2>&1; then
+            if nginx -t >/dev/null 2>&1; then
+                systemctl reload nginx >/dev/null 2>&1 || red "警告：nginx 重载失败，请手动检查"
+            else
+                red "警告：nginx 配置检查失败，未重载 nginx，请手动检查"
+            fi
+        fi
         sleep 1
         return 1
+    fi
+    # P2-9：删用户时同时清理限速、重置 v2ray 内存统计、清停用备份。
+    # preserve_data=1（重新添加协议）时保留，以备恢复。
+    if [[ "$preserve_data" != "1" ]]; then
+        delete_user_traffic_data "$username" || red "警告：${username} 的限速数据清理失败"
+        reset_v2ray_api_user_stats "$username"
+        rm -rf "/etc/sing-box/user_manager/disabled_users/$username"
     fi
     systemctl reload sing-box >/dev/null 2>&1
     if command -v nginx >/dev/null 2>&1; then
@@ -9821,20 +10295,78 @@ update_script() {
     local local_file="$work_dir/sb.sh"
     local traffic_url="https://raw.githubusercontent.com/hyp3699/kknnuonmkk/refs/heads/main/jiao/sing-box-name.sh"
     local traffic_file="/etc/sing-box/sing-box-name.sh"
+    local new_file="${local_file}.new"
+    local traffic_bak="${traffic_file}.bak"
     if [ -f "$local_file" ]; then
         cp -f "$local_file" "${local_file}.bak" 2>/dev/null
     fi
-    if ! verified_download "$remote_url" "$local_file" "install_singbox"; then
+    # 新版先下到 .new，不直接覆盖旧版：任何一步失败旧版都还在；
+    # .bak 只在已覆盖旧版后的失败路径上才真正用于回滚。
+    if ! verified_download "$remote_url" "$new_file" "install_singbox"; then
         red "\n更新失败：下载失败或校验未通过（旧版本已保留）"
+        rm -f "$new_file"
         return 1
     fi
-    chmod +x "$local_file"
-    ln -sf "$local_file" /usr/bin/sb
+    # 语法校验：不过就丢弃新版、保留旧版，绝不 exec。
+    if ! bash -n "$new_file"; then
+        red "\n更新失败：新版脚本语法校验未通过（旧版本已保留）"
+        rm -f "$new_file"
+        return 1
+    fi
+    # 版本比较：内容相同视为已是最新，不重复 exec；新版头注日期
+    # 更旧视为降级，拒绝更新（日期字段缺失/无法解析时不拦截）。
+    if [ -f "$local_file" ] && cmp -s "$new_file" "$local_file"; then
+        green "\n脚本已是最新版本，无需更新"
+        rm -f "$new_file"
+        return 0
+    fi
+    local _old_date _new_date _old_num _new_num
+    _old_date=$(grep -m1 '^# 最后更新时间:' "$local_file" 2>/dev/null | sed 's/^# 最后更新时间: *//')
+    _new_date=$(grep -m1 '^# 最后更新时间:' "$new_file" 2>/dev/null | sed 's/^# 最后更新时间: *//')
+    if [ -n "$_old_date" ] && [ -n "$_new_date" ] && [ "$_old_date" != "$_new_date" ]; then
+        _old_num=$(printf '%s' "$_old_date" | awk -F. '{printf "%04d%02d%02d", $1, $2, $3}')
+        _new_num=$(printf '%s' "$_new_date" | awk -F. '{printf "%04d%02d%02d", $1, $2, $3}')
+        if [ "$_new_num" -lt "$_old_num" ] 2>/dev/null; then
+            red "\n更新失败：新版日期（${_new_date}）比当前版（${_old_date}）更旧，拒绝降级（旧版本已保留）"
+            rm -f "$new_file"
+            return 1
+        fi
+    fi
+    if ! mv -f "$new_file" "$local_file"; then
+        red "\n更新失败：新版落盘失败（旧版本已保留）"
+        rm -f "$new_file"
+        return 1
+    fi
+    if ! chmod +x "$local_file" || ! ln -sf "$local_file" /usr/bin/sb; then
+        red "\n更新失败：新版启用失败，从备份恢复旧版本"
+        [ -f "${local_file}.bak" ] && cp -f "${local_file}.bak" "$local_file"
+        chmod +x "$local_file" 2>/dev/null
+        return 1
+    fi
+    # 流量脚本同理：先备份、下载到 .tmp、bash -n 校验；--init 失败
+    # 不再 || true 忽略，恢复备份的旧版并报错。
+    [ -f "$traffic_file" ] && cp -f "$traffic_file" "$traffic_bak" 2>/dev/null
     if verified_download "$traffic_url" "${traffic_file}.tmp" ""; then
-        mv -f "${traffic_file}.tmp" "$traffic_file"
-        chmod 700 "$traffic_file"
-        # 同步更新流量统计服务本身（singbox_traffic.py），否则修复不会生效
-        bash "$traffic_file" --init >/dev/null 2>&1 || true
+        if bash -n "${traffic_file}.tmp"; then
+            if [ -f "$traffic_file" ] && cmp -s "${traffic_file}.tmp" "$traffic_file"; then
+                rm -f "${traffic_file}.tmp"
+                yellow "流量统计脚本已是最新版本"
+            else
+                mv -f "${traffic_file}.tmp" "$traffic_file"
+                chmod 700 "$traffic_file"
+                # 同步更新流量统计服务本身（singbox_traffic.py），否则修复不会生效
+                if bash "$traffic_file" --init >/dev/null 2>&1; then
+                    green "流量统计脚本已更新"
+                else
+                    red "流量统计脚本 --init 失败，已恢复旧版本"
+                    [ -f "$traffic_bak" ] && mv -f "$traffic_bak" "$traffic_file"
+                    chmod 700 "$traffic_file" 2>/dev/null
+                fi
+            fi
+        else
+            rm -f "${traffic_file}.tmp"
+            yellow "流量统计脚本语法校验未通过，保留旧版本"
+        fi
     else
         rm -f "${traffic_file}.tmp"
         yellow "流量统计脚本更新失败，保留旧版本"
@@ -12628,6 +13160,41 @@ fi
 }
 
 # singbox 管理
+# 改隧道连接 IP（三项同构）：先备份原 cloudflared.json，jq 写到 mktemp
+# 临时文件再落盘，sing-box check 预检通过才 reload；预检或 reload
+# 失败都从备份回滚，不留“新配置落盘、旧配置运行”的不一致状态。
+_set_cloudflared_edge_ip() {
+    local edge_ip="$1" label="$2"
+    local cf_file="/etc/sing-box/conf/cloudflared.json"
+    local tmp bak
+    [ -f "$cf_file" ] || { red "cloudflared.json 不存在，无法切换隧道连接 IP"; return 1; }
+    tmp=$(mktemp /tmp/cloudflared.json.XXXXXX) || return 1
+    bak=$(mktemp /tmp/cloudflared.json.bak.XXXXXX) || { rm -f "$tmp"; return 1; }
+    cp -f "$cf_file" "$bak" || { red "备份 cloudflared.json 失败"; rm -f "$tmp" "$bak"; return 1; }
+    if ! jq ".inbounds[] |= if .type == \"cloudflared\" then .edge_ip_version = $edge_ip else . end" "$cf_file" > "$tmp"; then
+        red "隧道连接 IP 切换失败（配置生成失败，原配置未动）"
+        rm -f "$tmp" "$bak"
+        return 1
+    fi
+    mv -f "$tmp" "$cf_file"
+    if [ -x /etc/sing-box/sing-box ] && ! /etc/sing-box/sing-box check -C /etc/sing-box/conf >/dev/null 2>&1; then
+        red "隧道连接 IP 切换失败（新配置预检未通过，已回滚）"
+        mv -f "$bak" "$cf_file"
+        rm -f "$tmp"
+        return 1
+    fi
+    if systemctl reload sing-box 2>/dev/null; then
+        green "隧道连接 IP 已切换为：${label}"
+        rm -f "$bak"
+        return 0
+    fi
+    red "隧道连接 IP 切换失败（重载失败，已回滚原配置）"
+    mv -f "$bak" "$cf_file"
+    systemctl reload sing-box >/dev/null 2>&1 || true
+    rm -f "$tmp"
+    return 1
+}
+
 manage_singbox() {
     # 检查sing-box状态
     local singbox_status=$(check_singbox 2>/dev/null)
@@ -12657,10 +13224,29 @@ manage_singbox() {
     case "${choice}" in
         1) start_singbox ;;  
         2) stop_singbox ;;
-		3) systemctl reload sing-box
-		   green "正在重载"
-           sleep 1
-		   green "重载完成"
+		3) if command_exists systemctl; then
+		       if [ -x /etc/sing-box/sing-box ] && ! /etc/sing-box/sing-box check -C /etc/sing-box/conf >/dev/null 2>&1; then
+		           red "配置校验失败，未重载 sing-box"
+		       elif ! systemctl reload sing-box; then
+		           red "重载 sing-box 失败（systemctl reload 返回非零）"
+		       elif ! systemctl is-active --quiet sing-box; then
+		           red "重载后 sing-box 未处于运行状态"
+		       else
+		           green "重载完成"
+		       fi
+		   elif command -v rc-service >/dev/null 2>&1; then
+		       if [ -x /etc/sing-box/sing-box ] && ! /etc/sing-box/sing-box check -C /etc/sing-box/conf >/dev/null 2>&1; then
+		           red "配置校验失败，未重载 sing-box"
+		       elif ! rc-service sing-box reload; then
+		           red "重载 sing-box 失败（rc-service reload 返回非零）"
+		       elif ! rc-service sing-box status >/dev/null 2>&1; then
+		           red "重载后 sing-box 未处于运行状态"
+		       else
+		           green "重载完成"
+		       fi
+		   else
+		       red "没有 systemd / OpenRC，无法重载 sing-box"
+		   fi
 			;;
         s|S) read -rp "确定要重启 sing-box 服务吗？输入 y 确认: " confirm
              if [[ "$confirm" =~ ^[Yy]$ ]]; then
@@ -12670,36 +13256,9 @@ manage_singbox() {
              sleep 1
              fi
               ;;
-		4)
-           if jq '.inbounds[] |= if .type == "cloudflared" then .edge_ip_version = 0 else . end' \
-           /etc/sing-box/conf/cloudflared.json > /tmp/cloudflared.json &&
-           mv /tmp/cloudflared.json /etc/sing-box/conf/cloudflared.json &&
-           systemctl reload sing-box; then
-               green "隧道连接 IP 已切换为：自动"
-           else
-               red "隧道连接 IP 切换失败（配置写入或重载失败）"
-           fi
-           ;;
-5)
-    if jq '.inbounds[] |= if .type == "cloudflared" then .edge_ip_version = 4 else . end' \
-        /etc/sing-box/conf/cloudflared.json > /tmp/cloudflared.json &&
-    mv /tmp/cloudflared.json /etc/sing-box/conf/cloudflared.json &&
-    systemctl reload sing-box; then
-        green "隧道连接 IP 已切换为：仅IPv4"
-    else
-        red "隧道连接 IP 切换失败（配置写入或重载失败）"
-    fi
-    ;;
-6)
-    if jq '.inbounds[] |= if .type == "cloudflared" then .edge_ip_version = 6 else . end' \
-        /etc/sing-box/conf/cloudflared.json > /tmp/cloudflared.json &&
-    mv /tmp/cloudflared.json /etc/sing-box/conf/cloudflared.json &&
-    systemctl reload sing-box; then
-        green "隧道连接 IP 已切换为：仅IPv6"
-    else
-        red "隧道连接 IP 切换失败（配置写入或重载失败）"
-    fi
-    ;;
+		4) _set_cloudflared_edge_ip 0 "自动" ;;
+		5) _set_cloudflared_edge_ip 4 "仅IPv4" ;;
+		6) _set_cloudflared_edge_ip 6 "仅IPv6" ;;
 7)
     cdn_ip_manager
     ;;
@@ -13132,9 +13691,9 @@ FANOUT_PROFILE_FILES="${FANOUT_PROFILE_FILES:-/etc/profile /etc/profile.d/*go* $
 # 等就绪的轮询次数（每次 1 秒）；测试里调小
 FANOUT_WAIT_TRIES="${FANOUT_WAIT_TRIES:-15}"
 
-# 装了没：二进制或工作目录有一个就算（工作目录留着数据，卸载时可能只剩它）
+# 装了没：只有二进制可执行才算（只剩数据目录不算已安装，否则会跳过安装直接拉起不存在的服务）
 fanout_installed() {
-    [ -x "$FANOUT_BIN" ] || [ -d "$FANOUT_WORK_DIR" ]
+    [ -x "$FANOUT_BIN" ]
 }
 
 # systemd 与 OpenRC 两套：能 systemctl 且确实由 systemd 引导才算 systemd
@@ -13319,12 +13878,20 @@ fanout_show_addr() {
 }
 
 # 服务控制：systemd / OpenRC 各一套
+# 失败时保留服务管理器的错误信息（不再全重定向到 /dev/null），调用方检查返回值。
 fanout_svc_start() {
+    local out rc
     if fanout_is_systemd; then
-        systemctl enable --now "$FANOUT_UNIT" >/dev/null 2>&1 || systemctl start "$FANOUT_UNIT" >/dev/null 2>&1
+        out=$(systemctl enable --now "$FANOUT_UNIT" 2>&1) || out=$(systemctl start "$FANOUT_UNIT" 2>&1)
+        rc=$?
+        [ "$rc" -ne 0 ] && red "启动网页面板失败：${out}"
+        return "$rc"
     elif command -v rc-service >/dev/null 2>&1; then
         rc-update add "$FANOUT_UNIT" default >/dev/null 2>&1
-        rc-service "$FANOUT_UNIT" start >/dev/null 2>&1
+        out=$(rc-service "$FANOUT_UNIT" start 2>&1)
+        rc=$?
+        [ "$rc" -ne 0 ] && red "启动网页面板失败：${out}"
+        return "$rc"
     else
         red "没有 systemd / OpenRC，无法托管网页面板"
         return 1
@@ -13332,20 +13899,36 @@ fanout_svc_start() {
 }
 
 fanout_svc_stop() {
+    local out rc
     if fanout_is_systemd; then
-        systemctl disable --now "$FANOUT_UNIT" >/dev/null 2>&1
+        out=$(systemctl disable --now "$FANOUT_UNIT" 2>&1)
+        rc=$?
+        [ "$rc" -ne 0 ] && red "停止网页面板失败：${out}"
+        return "$rc"
     elif command -v rc-service >/dev/null 2>&1; then
-        rc-service "$FANOUT_UNIT" stop >/dev/null 2>&1
+        out=$(rc-service "$FANOUT_UNIT" stop 2>&1)
+        rc=$?
         rc-update del "$FANOUT_UNIT" default >/dev/null 2>&1
+        [ "$rc" -ne 0 ] && red "停止网页面板失败：${out}"
+        return "$rc"
     fi
+    return 0
 }
 
 fanout_svc_restart() {
+    local out rc
     if fanout_is_systemd; then
-        systemctl restart "$FANOUT_UNIT" >/dev/null 2>&1
+        out=$(systemctl restart "$FANOUT_UNIT" 2>&1)
+        rc=$?
     elif command -v rc-service >/dev/null 2>&1; then
-        rc-service "$FANOUT_UNIT" restart >/dev/null 2>&1
+        out=$(rc-service "$FANOUT_UNIT" restart 2>&1)
+        rc=$?
+    else
+        red "没有 systemd / OpenRC，无法托管网页面板"
+        return 1
     fi
+    [ "$rc" -ne 0 ] && red "重启网页面板失败：${out}"
+    return "$rc"
 }
 
 fanout_svc_daemon_reload() {
@@ -13445,7 +14028,9 @@ fanout_disable() {
     local confirm
     read -rp "确定关闭网页面板？(y/N，数据会保留): " confirm
     [[ "$confirm" =~ ^[Yy]$ ]] || { yellow "已取消"; return 1; }
-    fanout_svc_stop
+    if ! fanout_svc_stop; then
+        yellow "停止服务命令报错，下面确认进程是否已退出"
+    fi
     sleep 1
     if fanout_running; then
         red "没能停掉，看看日志："
@@ -13474,7 +14059,7 @@ fanout_change_password() {
     mkdir -p "$FANOUT_WORK_DIR"
     umask 077
     printf '%s\n' "$pw" > "$FANOUT_WORK_DIR/password"
-    fanout_svc_restart
+    fanout_svc_restart || { red "重启网页面板失败"; return 1; }
     fanout_wait_ready || { red "重启后 15 秒内没就绪，日志："; fanout_show_logs 25; return 1; }
     green "新口令：$pw"
     fanout_show_addr
@@ -13501,7 +14086,7 @@ fanout_change_basepath() {
         umask 077
         printf '%s\n' "$bp" > "$FANOUT_WORK_DIR/basepath"
     fi
-    fanout_svc_restart
+    fanout_svc_restart || { red "重启网页面板失败"; return 1; }
     fanout_wait_ready || { red "重启后 15 秒内没就绪，日志："; fanout_show_logs 25; return 1; }
     green "新路径：/$(fanout_basepath)/"
     fanout_show_addr
@@ -13510,17 +14095,17 @@ fanout_change_basepath() {
 # 改端口：settings.json 是权威来源；老 unit 里的 -web 与 nginx 的 proxy_pass 一起同步
 fanout_set_settings_port() {
     local new="$1"
-    mkdir -p "$FANOUT_WORK_DIR"
+    mkdir -p "$FANOUT_WORK_DIR" || return 1
     if [ -f "$FANOUT_WORK_DIR/settings.json" ]; then
         if grep -q '"port"' "$FANOUT_WORK_DIR/settings.json"; then
             sed -i -E "s/\"port\"[[:space:]]*:[[:space:]]*[0-9]+/\"port\": ${new}/" \
-                "$FANOUT_WORK_DIR/settings.json"
+                "$FANOUT_WORK_DIR/settings.json" || return 1
         else
-            sed -i -E "1s/\{/\{\n  \"port\": ${new},/" "$FANOUT_WORK_DIR/settings.json"
+            sed -i -E "1s/\{/\{\n  \"port\": ${new},/" "$FANOUT_WORK_DIR/settings.json" || return 1
         fi
     else
-        printf '{\n  "port": %s,\n  "listen_addr": ""\n}\n' "$new" > "$FANOUT_WORK_DIR/settings.json"
-        chmod 600 "$FANOUT_WORK_DIR/settings.json"
+        printf '{\n  "port": %s,\n  "listen_addr": ""\n}\n' "$new" > "$FANOUT_WORK_DIR/settings.json" || return 1
+        chmod 600 "$FANOUT_WORK_DIR/settings.json" || return 1
     fi
 }
 
@@ -13561,7 +14146,7 @@ fanout_change_port() {
         fi
     fi
 
-    fanout_svc_restart
+    fanout_svc_restart || { red "重启网页面板失败"; return 1; }
     fanout_wait_ready || { red "改完端口后 15 秒内没就绪，日志："; fanout_show_logs 25; return 1; }
     green "已改为 ${new} 并重启"
     fanout_show_addr
@@ -13684,7 +14269,7 @@ IPV6EOF
     sysctl -qw net.ipv6.conf.all.disable_ipv6=1 2>/dev/null
     sysctl -qw net.ipv6.conf.default.disable_ipv6=1 2>/dev/null
     sysctl -qw net.ipv6.conf.lo.disable_ipv6=1 2>/dev/null
-    fanout_svc_restart >/dev/null 2>&1
+    fanout_svc_restart || { red "重启网页面板失败，IPv6 设置可能未生效"; return 1; }
     green "已禁用 IPv6（重启后依然生效）"
 }
 
@@ -13811,7 +14396,7 @@ FANOUTNGX
 
     # 只让 nginx 访问后端：外面只能走 HTTPS 域名
     fanout_set_listen_addr "127.0.0.1"
-    fanout_svc_restart
+    fanout_svc_restart || { red "重启网页面板失败"; return 1; }
     fanout_wait_ready || { red "切换域名后 15 秒内没就绪，日志："; fanout_show_logs 25; return 1; }
     green "域名已设置：现在只能通过 HTTPS 域名访问（IP:端口 已关闭）"
     fanout_show_addr
@@ -13831,7 +14416,7 @@ fanout_remove_domain() {
         fanout_nginx_reload
     fi
     fanout_set_listen_addr ""
-    fanout_svc_restart
+    fanout_svc_restart || { red "重启网页面板失败"; return 1; }
     fanout_wait_ready || { red "恢复后 15 秒内没就绪，日志："; fanout_show_logs 25; return 1; }
     green "已移除面板域名（证书保留在证书管理里），恢复 IP:端口 访问"
     fanout_show_addr
@@ -13858,6 +14443,29 @@ fanout_domain_menu() {
     done
 }
 
+# 更新失败时恢复备份的旧二进制并拉起旧版（P1-14）；返回拉起后的运行状态
+_fanout_rollback_to_backup() {
+    if [ -f "$FANOUT_BIN.bak" ]; then
+        install -m 755 "$FANOUT_BIN.bak" "$FANOUT_BIN" 2>/dev/null ||
+            cp -f "$FANOUT_BIN.bak" "$FANOUT_BIN" 2>/dev/null
+        chmod 755 "$FANOUT_BIN" 2>/dev/null || true
+    fi
+    # 先停掉可能还在跑（或崩溃重启循环里）的新版进程，再拉起旧版
+    fanout_svc_stop || true
+    sleep 1
+    if ! fanout_svc_start; then
+        red "旧版本拉起失败"
+        return 1
+    fi
+    sleep 1
+    if fanout_running; then
+        green "已恢复旧版本 $(fanout_version) 并拉起"
+        return 0
+    fi
+    red "旧版本拉起后进程未在运行"
+    return 1
+}
+
 # ── 更新面板 ──────────────────────────────────────────
 # 沿用 f 菜单的做法：先问 GitHub API 拿 tag，再按 tag 下载对应架构的包，
 # 校验新二进制能跑（-version），停服务替换，数据目录不动，最后清掉旧 f。
@@ -13866,7 +14474,7 @@ fanout_update() {
         red "网页面板还没安装"
         return 1
     fi
-    local arch goarch tmp tag cur url
+    local arch goarch tmp tag cur url checksums_url
     arch=$(uname -m)
     case "$arch" in
         x86_64) goarch=amd64 ;;
@@ -13886,11 +14494,42 @@ fanout_update() {
         yellow "获取最新版本号失败，改用 latest 地址"
         url="https://github.com/hyp3699/fanout/releases/latest/download/fanout-linux-${goarch}.tar.gz"
     fi
+    # 版本相同直接跳过，不停服、不重装（P2-3）
+    if [ -n "$tag" ] && [ "${cur#v}" = "${tag#v}" ]; then
+        green "已是最新版本 ${tag}，无需更新"
+        return 0
+    fi
+    if [ -n "$tag" ]; then
+        checksums_url="https://github.com/hyp3699/fanout/releases/download/${tag}/checksums.txt"
+    else
+        checksums_url="https://github.com/hyp3699/fanout/releases/latest/download/checksums.txt"
+    fi
     tmp=$(mktemp -d)
     echo "  正在下载..."
-    if ! curl -fsSL --max-time 120 "$url" -o "$tmp/f.tar.gz" || ! tar xzf "$tmp/f.tar.gz" -C "$tmp" \
-       || [ ! -s "$tmp/fanout" ]; then
+    if ! curl -fsSL --max-time 120 "$url" -o "$tmp/f.tar.gz"; then
         red "下载失败"
+        rm -rf "$tmp"
+        return 1
+    fi
+    # release 里有 checksums.txt 就校验 sha256，校验失败不安装（P2-3）
+    if curl -fsSL --max-time 30 "$checksums_url" -o "$tmp/checksums.txt" 2>/dev/null; then
+        local expected actual
+        expected=$(awk -v f="fanout-linux-${goarch}.tar.gz" '{ gsub(/^\*/, "", $2); if ($2 == f) print $1 }' "$tmp/checksums.txt")
+        if [ -n "$expected" ]; then
+            actual=$(sha256sum "$tmp/f.tar.gz" | awk '{print $1}')
+            if [ "$expected" != "$actual" ]; then
+                red "下载包 sha256 校验失败（期望 ${expected}，实际 ${actual}），已取消安装"
+                rm -rf "$tmp"
+                return 1
+            fi
+        else
+            yellow "checksums.txt 里没有 fanout-linux-${goarch}.tar.gz 的记录，跳过校验"
+        fi
+    else
+        yellow "未下载到 checksums.txt，跳过校验"
+    fi
+    if ! tar xzf "$tmp/f.tar.gz" -C "$tmp" || [ ! -s "$tmp/fanout" ]; then
+        red "解压失败"
         rm -rf "$tmp"
         return 1
     fi
@@ -13900,23 +14539,80 @@ fanout_update() {
         return 1
     fi
 
-    fanout_is_systemd && systemctl stop "$FANOUT_UNIT" >/dev/null 2>&1
-    command -v rc-service >/dev/null 2>&1 && ! fanout_is_systemd && rc-service "$FANOUT_UNIT" stop >/dev/null 2>&1
-    install -m 755 "$tmp/fanout" "$FANOUT_BIN"
+    # 更新前备份旧二进制，失败可回滚（P1-14）
+    if ! cp -f "$FANOUT_BIN" "$FANOUT_BIN.bak"; then
+        red "备份旧面板二进制失败，已取消更新"
+        rm -rf "$tmp"
+        return 1
+    fi
+    # 停旧进程并确认已退出，再覆盖二进制（P1-14）
+    fanout_svc_stop || yellow "停止旧面板服务时报错，下面确认进程是否已退出"
+    local _i
+    for _i in $(seq 1 10); do
+        fanout_running || break
+        sleep 1
+    done
+    if fanout_running; then
+        if fanout_is_systemd; then
+            systemctl kill "$FANOUT_UNIT" >/dev/null 2>&1
+            sleep 2
+        fi
+    fi
+    if fanout_running; then
+        red "旧面板进程仍在运行，取消更新（未覆盖二进制）"
+        rm -rf "$tmp"
+        return 1
+    fi
+    if ! install -m 755 "$tmp/fanout" "$FANOUT_BIN"; then
+        red "安装新二进制失败，正在恢复旧版本..."
+        _fanout_rollback_to_backup || red "旧版本恢复失败，请手动从 ${FANOUT_BIN}.bak 恢复"
+        rm -rf "$tmp"
+        return 1
+    fi
     # 老版本把端口写在 unit 的 -web 里，更新时搬进 settings.json 再摘掉
     local unit unit_port
     unit=$(fanout_unit_file)
     unit_port=$(grep -oE '\-web [0-9]+' "$unit" 2>/dev/null | grep -oE '[0-9]+' | head -1)
     if [ -n "$unit_port" ]; then
-        [ -f "$FANOUT_WORK_DIR/settings.json" ] || fanout_set_settings_port "$unit_port"
-        sed -i "s/-web ${unit_port} //" "$unit" 2>/dev/null
+        # settings.json 已存在但无 port 字段也要写入（P1-15）
+        if ! fanout_set_settings_port "$unit_port"; then
+            red "端口 ${unit_port} 写入 settings.json 失败，正在恢复旧版本..."
+            _fanout_rollback_to_backup || red "旧版本恢复失败，请手动从 ${FANOUT_BIN}.bak 恢复"
+            rm -rf "$tmp"
+            return 1
+        fi
+        if ! sed -i "s/-web ${unit_port} //" "$unit" 2>/dev/null; then
+            red "从服务文件移除 -web ${unit_port} 失败，正在恢复旧版本..."
+            _fanout_rollback_to_backup || red "旧版本恢复失败，请手动从 ${FANOUT_BIN}.bak 恢复"
+            rm -rf "$tmp"
+            return 1
+        fi
         fanout_svc_daemon_reload
         echo "  已把端口 ${unit_port} 迁移到 settings.json"
     fi
     rm -f "$FANOUT_OLD_MENU"
-    fanout_svc_start
+    if ! fanout_svc_start; then
+        red "启动新版面板失败，正在恢复旧版本..."
+        _fanout_rollback_to_backup || red "旧版本恢复失败，请手动从 ${FANOUT_BIN}.bak 恢复"
+        rm -rf "$tmp"
+        return 1
+    fi
     rm -rf "$tmp"
-    fanout_wait_ready || { red "更新后 15 秒内没就绪，日志："; fanout_show_logs 25; return 1; }
+    if ! fanout_wait_ready; then
+        # 访问路径为空时，运行中+端口通+有口令即算就绪（与 fanout_enable 的豁免一致，P2-4）
+        local _pw _bp
+        _pw=$(fanout_password)
+        _bp=$(fanout_basepath)
+        if fanout_running && fanout_port_listening && [ -n "$_pw" ] && [ -z "$_bp" ]; then
+            yellow "访问路径为空（已被去掉前缀），按无前缀访问"
+        else
+            red "更新后 15 秒内没就绪，日志："
+            fanout_show_logs 25
+            red "新版本未就绪，正在恢复旧版本..."
+            _fanout_rollback_to_backup || red "旧版本恢复失败，请手动从 ${FANOUT_BIN}.bak 恢复"
+            return 1
+        fi
+    fi
     green "已更新到 $(fanout_version)"
     fanout_show_addr
 }
@@ -14094,8 +14790,9 @@ fanout_menu() {
             8) fanout_list_tunnels; read -rp "按回车返回..." _ ;;
             9)
                 if fanout_installed; then
-                    fanout_svc_restart
-                    if fanout_wait_ready; then
+                    if ! fanout_svc_restart; then
+                        red "重启面板失败"
+                    elif fanout_wait_ready; then
                         green "已重启"
                         fanout_show_addr
                     else
@@ -15709,10 +16406,19 @@ while true; do
             check_singbox &>/dev/null; check_singbox=$?
             if [ ${check_singbox} -eq 0 ]; then
                 yellow "sing-box 已经安装！\n"
+            elif [ ${check_singbox} -eq 1 ]; then
+                # 已装但未运行：只启动服务，绝不调 install_singbox 全量重装
+                #（重装会轮换 Reality 证书并重写配置，旧节点全部失效）。
+                yellow "sing-box 已安装但未运行，正在启动（不重装）...\n"
+                if ! manage_service "sing-box" "start"; then
+                    red "sing-box 启动失败，未执行重装；请检查配置后重试\n"
+                fi
             else
 			    optimize_dns
                 manage_packages install nginx jq tar openssl lsof coreutils
-                install_singbox
+                _install_failed=0
+                install_singbox || { red "sing-box 安装失败，已停止后续安装步骤"; _install_failed=1; }
+                if [ "$_install_failed" = 0 ]; then
 				TRAFFIC_SCRIPT_URL="https://raw.githubusercontent.com/hyp3699/kknnuonmkk/refs/heads/main/jiao/sing-box-name.sh"
 TRAFFIC_SCRIPT="/etc/sing-box/sing-box-name.sh"
 if verified_download "$TRAFFIC_SCRIPT_URL" "${TRAFFIC_SCRIPT}.new" ""; then
@@ -15724,24 +16430,28 @@ else
     red "流量统计脚本下载失败或校验未通过，已跳过（不执行旧版本）"
 fi
                 if command_exists systemctl; then
-                    main_systemd_services
+                    main_systemd_services || { red "sing-box 服务启动失败，已停止后续安装步骤"; _install_failed=1; }
                 elif command_exists rc-update; then
                     alpine_openrc_services
                     change_hosts
                     if ! rc-service sing-box restart; then
-                        red "sing-box 服务启动失败"
+                        red "sing-box 服务启动失败，已停止后续安装步骤"
+                        _install_failed=1
                     fi
                 else
                     echo "Unsupported init system"
                     break
                 fi
+                fi
 
+                if [ "$_install_failed" = 0 ]; then
                 sleep 5
                 
                 add_nginx_conf
 				ensure_nginx_autostart
 				create_shortcut
 				setup_vps_traffic_stats
+                fi
             fi
            ;;
         2) uninstall_singbox ;;
