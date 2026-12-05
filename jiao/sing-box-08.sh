@@ -1572,7 +1572,127 @@ tunnel_name=$(echo "$tunnel_data" |
         jq -r '.errors[]?.message // empty'
     return 1
 }
-    
+# ── 删除 Cloudflare Tunnel 路由（cf_add_tunnel_route 的反向操作，P2-13a）──
+# 按入站监听端口 + WS 路径匹配 ingress 规则：建路由时写的是
+# {hostname, path, service: scheme://127.0.0.1:port}，删时按同一对 (port, path)
+# 反查，只删属于该入站的路由；主机名删空后（无剩余 ingress 指向它）才删对应
+# DNS CNAME，避免误删共用域名的其他入站路由。
+# 无 Cloudflare 凭据时不交互索要，直接跳过并告警（删入站不应被可选清理阻塞）。
+cf_remove_tunnel_route() {
+    local port="$1"
+    local path="${2:-/}"
+    local tunnel_list tunnel_data tunnel_id tunnel_name connections_ips is_local_tunnel
+    local config_data ingress removed_hostnames kept new_config response
+    local hostname zone_id dns_rc
+    [[ -z "$port" ]] && { red "未获取到入站端口，无法删除 Tunnel 路由"; return 1; }
+    [[ "$path" != /* ]] && path="/$path"
+    if [[ -z "${CF_TOKEN:-}" && ( -z "${CF_EMAIL:-}" || -z "${CF_KEY:-}" ) ]]; then
+        yellow "未配置 Cloudflare 凭据，跳过删除 Tunnel 路由（该入站若用过 Tunnel，请在 Cloudflare 控制台手动删除路由）"
+        return 0
+    fi
+    if [[ -z "${CF_ACCOUNT_ID:-}" ]]; then
+        if ! cf_get_account_id; then
+            red "获取 Cloudflare Account ID 失败，无法删除 Tunnel 路由"
+            return 1
+        fi
+    fi
+    # ── 找本机 Tunnel（与 cf_add_tunnel_route 相同的判定：连接 origin_ip == 本机 IP）──
+    ip_address
+    tunnel_list=$(cf_call GET \
+        "/accounts/${CF_ACCOUNT_ID}/cfd_tunnel?per_page=100" \
+        2>/dev/null)
+    if [[ "$(echo "$tunnel_list" | jq -r '.success // false' 2>/dev/null)" != "true" ]]; then
+        red "获取 Cloudflare Tunnel 列表失败，无法删除路由"
+        return 1
+    fi
+    is_local_tunnel=0
+    tunnel_id=""
+    tunnel_name=""
+    while read -r tunnel_id; do
+        [[ -z "$tunnel_id" ]] && continue
+        tunnel_data=$(cf_call GET \
+            "/accounts/${CF_ACCOUNT_ID}/cfd_tunnel/${tunnel_id}" \
+            2>/dev/null)
+        [[ "$(echo "$tunnel_data" | jq -r '.success // false' 2>/dev/null)" != "true" ]] && continue
+        connections_ips=$(echo "$tunnel_data" |
+            jq -r '.result.connections[]?.origin_ip // empty' |
+            sort -u)
+        is_local_tunnel=0
+        if [[ -n "$ipv4_address" ]] &&
+           echo "$connections_ips" | grep -Fxq "$ipv4_address"; then
+            is_local_tunnel=1
+        fi
+        if [[ -n "$ipv6_address" ]] &&
+           echo "$connections_ips" | grep -Fxq "$ipv6_address"; then
+            is_local_tunnel=1
+        fi
+        if [[ "$is_local_tunnel" == "1" ]]; then
+            tunnel_name=$(echo "$tunnel_data" |
+                jq -r '.result.name // "-"')
+            break
+        fi
+    done < <(
+        echo "$tunnel_list" |
+            jq -r '.result[]?.id // empty'
+    )
+    if [[ "$is_local_tunnel" != "1" || -z "$tunnel_id" ]]; then
+        yellow "未找到本机 Cloudflare Tunnel，跳过删除 Tunnel 路由"
+        return 0
+    fi
+    config_data=$(cf_call GET \
+        "/accounts/${CF_ACCOUNT_ID}/cfd_tunnel/${tunnel_id}/configurations" \
+        2>/dev/null)
+    if [[ "$(echo "$config_data" | jq -r '.success // false')" != "true" ]]; then
+        red "获取 Tunnel 配置失败，无法删除路由"
+        return 1
+    fi
+    ingress=$(echo "$config_data" | jq -c '.result.config.ingress // []')
+    removed_hostnames=$(echo "$ingress" | jq -r \
+        --arg p "$port" --arg pa "$path" \
+        '[.[]? | select(((.service // "") | test("^https?://127\\.0\\.0\\.1:" + $p + "$")) and ((.path // "/") == $pa)) | .hostname // empty] | unique | .[]')
+    if [[ -z "$removed_hostnames" ]]; then
+        green "该入站没有 Tunnel 路由，无需删除"
+        return 0
+    fi
+    kept=$(echo "$ingress" | jq -c \
+        --arg p "$port" --arg pa "$path" \
+        '[.[]? | select((((.service // "") | test("^https?://127\\.0\\.0\\.1:" + $p + "$")) and ((.path // "/") == $pa)) | not)]')
+    new_config=$(jq -n --argjson ingress "$kept" \
+        '{config: {ingress: (($ingress | map(select(.service != "http_status:404"))) + [{service: "http_status:404"}])}}')
+    response=$(cf_call PUT \
+        "/accounts/${CF_ACCOUNT_ID}/cfd_tunnel/${tunnel_id}/configurations" \
+        "$new_config" \
+        2>/dev/null)
+    if [[ "$(echo "$response" | jq -r '.success // false')" != "true" ]]; then
+        red "Tunnel 路由删除失败！"
+        echo "$response" | jq -r '.errors[]?.message // empty'
+        return 1
+    fi
+    green "Tunnel 路由已删除：$(echo "$removed_hostnames" | paste -sd ',' -)"
+    # ── 主机名无剩余 ingress 才删 DNS CNAME（建路由时建的 CNAME 的反向操作）──
+    dns_rc=0
+    while read -r hostname; do
+        [[ -z "$hostname" ]] && continue
+        if echo "$kept" | jq -e --arg h "$hostname" 'any(.[]?; .hostname == $h)' >/dev/null 2>&1; then
+            yellow "域名 ${hostname} 仍有其他 Tunnel 路由，保留其 DNS 记录"
+            continue
+        fi
+        zone_id=$(cf_find_zone "$hostname" 2>/dev/null)
+        if [[ -z "$zone_id" ]]; then
+            yellow "未找到 ${hostname} 对应 Zone，跳过删除其 DNS 记录"
+            dns_rc=1
+            continue
+        fi
+        if cf_delete_dns "$zone_id" "$hostname"; then
+            green "${hostname} DNS 解析已删除"
+        else
+            red "${hostname} DNS 解析删除失败"
+            dns_rc=1
+        fi
+    done <<< "$removed_hostnames"
+    return $dns_rc
+}
+
 TOKEN_FILE="/etc/sing-box/token"
 token_manage() {
     mkdir -p /etc/sing-box
@@ -3444,6 +3564,54 @@ EOF
     return $rc
 }
 
+# 列出正在跑的旧 sing-box 进程 pid：按“二进制路径 + run”匹配命令行，
+# 避免误伤同名脚本。有 pgrep 就用 pgrep，否则扫 /proc/cmdline。
+_sb_running_singbox_pids() {
+    local _d _pid _cmd
+    if command -v pgrep >/dev/null 2>&1; then
+        pgrep -f "${work_dir}/sing-box run" 2>/dev/null || true
+        return 0
+    fi
+    for _d in /proc/[0-9]*; do
+        _pid=${_d#/proc/}
+        [ "$_pid" = "$$" ] && continue
+        [ -r "$_d/cmdline" ] || continue
+        _cmd=$(tr '\0' ' ' < "$_d/cmdline" 2>/dev/null) || continue
+        case "$_cmd" in
+            *"${work_dir}/sing-box run"*) printf '%s\n' "$_pid" ;;
+        esac
+    done
+}
+
+# 重装覆盖二进制前停掉正在跑的旧 sing-box：先走服务管理器 stop（单元
+# 齐全时），再按二进制路径杀残留进程（单元缺失时 stop 是空操作，旧进程
+# 可能仍在跑——这正是 check_singbox 返回 2 但旧进程仍在跑的边缘）。
+# 停不掉就返回非零，调用方中止安装，不让新旧进程混跑；无旧进程时
+# 直接返回 0。
+_stop_singbox_before_replace() {
+    local _pid _w
+    stop_singbox >/dev/null 2>&1 || true
+    for _pid in $(_sb_running_singbox_pids); do
+        kill "$_pid" >/dev/null 2>&1 || true
+    done
+    _w=0
+    while [ "$_w" -lt 5 ] && [ -n "$(_sb_running_singbox_pids)" ]; do
+        sleep 1
+        _w=$((_w + 1))
+    done
+    if [ -n "$(_sb_running_singbox_pids)" ]; then
+        for _pid in $(_sb_running_singbox_pids); do
+            kill -9 "$_pid" >/dev/null 2>&1 || true
+        done
+        sleep 1
+        if [ -n "$(_sb_running_singbox_pids)" ]; then
+            red "旧 sing-box 进程无法停止，安装中止（避免新旧进程混跑）"
+            return 1
+        fi
+    fi
+    return 0
+}
+
 install_singbox() {
     clear
     purple "正在安装sing-box中，请稍后..."
@@ -3477,12 +3645,22 @@ install_singbox() {
 
 TAR="sing-box-linux-${ARCH}.tar.gz"
 URL="https://github.com/hyp3699/sssssssssssiiii/releases/download/${latest_tag}/${TAR}"
-if ! { curl -fSL --connect-timeout 15 --max-time 600 -o "${work_dir}/${TAR}" "$URL" && tar -xzf "${work_dir}/${TAR}" -C "${work_dir}" && { [ ! -f "${work_dir}/sing-box-linux-${ARCH}" ] || mv -f "${work_dir}/sing-box-linux-${ARCH}" "${work_dir}/sing-box"; } && chmod +x "${work_dir}/sing-box"; }; then
+if ! { curl -fSL --connect-timeout 15 --max-time 600 -o "${work_dir}/${TAR}" "$URL" && tar -xzf "${work_dir}/${TAR}" -C "${work_dir}"; }; then
     rm -f "${work_dir}/${TAR}"
     red "sing-box 下载或解压失败"
     return 1
 fi
 rm -f "${work_dir}/${TAR}"
+# 新二进制确实解出后、落盘前，先停掉正在跑的旧进程：配置/单元缺失时
+# check_singbox 返回 2 才会走到重装，但旧进程可能仍在跑；不先停，mv
+# 换掉的只是磁盘文件，旧进程继续跑旧二进制，而后
+# main_systemd_services 的 start 对运行中服务是空操作，新旧混跑。
+# 下载失败时上面已 return 1，旧进程不受影响。
+if [ -f "${work_dir}/sing-box-linux-${ARCH}" ]; then
+    _stop_singbox_before_replace || { red "停止旧 sing-box 进程失败，安装中止"; return 1; }
+    mv -f "${work_dir}/sing-box-linux-${ARCH}" "${work_dir}/sing-box" || { red "sing-box 二进制替换失败"; return 1; }
+    chmod +x "${work_dir}/sing-box"
+fi
     if [ ! -x "${work_dir}/sing-box" ]; then
         red "sing-box 二进制下载或解压失败，安装中止"
         return 1
@@ -5593,9 +5771,22 @@ def split_url(line):
         host, port, path, query = "", None, "", []
     return (scheme, userinfo, host, port, path, tuple(sorted(query)), frag)
 
+def _disc(parsed):
+    # fuzzy 多候选时的二次确认字段：(port, path, frag, sni)
+    if parsed is None:
+        return (None, None, None, None)
+    if parsed[0] == "vmess":
+        obj, frag = parsed[1], parsed[2]
+        return (str(obj.get("port")), obj.get("path"), frag, obj.get("sni"))
+    scheme, userinfo, host, port, path, query, frag = parsed
+    qd = dict(query)
+    # 区分入站的 path：vless/vmess 类链接的 WS/XHTTP 路径在 path 查询参数里
+    # （URL path 为空），其余协议用 URL path。
+    return (port, qd.get("path", path), frag, qd.get("sni"))
+
 def keys(parsed):
     if parsed is None:
-        return (None, None)
+        return (None, None, None)
     if parsed[0] == "vmess":
         _, obj, frag = parsed
         exact = ("vmess", obj.get("add"), str(obj.get("port")),
@@ -5603,15 +5794,24 @@ def keys(parsed):
                  obj.get("tls"), obj.get("sni"), obj.get("ps"))
         loose = ("vmess", obj.get("add"), obj.get("net"), obj.get("path"),
                  obj.get("host"), obj.get("tls"), obj.get("ps"))
-        return (exact, loose)
+        # vmess 的 loose 已含 path/ps，不受同 host 串行影响，fuzzy 保持 None 不动它。
+        return (exact, loose, None)
     scheme, userinfo, host, port, path, query, frag = parsed
     exact = (scheme, host, port, path, tuple(sorted(query)), frag)
-    # P1-1：loose 键忽略 encryption、path（URL path 与 path 查询参数）、
-    # frag（备注），只留 scheme/host + 其余 query 参数；主链接改了这三项后，
-    # 已有用户订阅里的对应行仍能匹配上并更新，而不是被丢弃。
+    # P1-1：loose 键忽略 encryption、sni、frag（备注），只留 scheme/host/port/path
+    # + 其余 query 参数；主链接改了这三项后，已有用户订阅里的对应行仍能匹配上
+    # 并更新，而不是被丢弃。
+    # Issue 2：旧版 loose 不含 port/path，同 host 下只差 path/port 的两个入站
+    # 会串行——现把 port/path 加回 loose；改路径/改端口的兜底交给下面的 fuzzy 层。
+    # 注意 vless/vmess 类链接的 WS/XHTTP 路径在 path 查询参数里（URL path 为空），
+    # 所以这里的 path 取查询参数 path（无则取 URL path）。
     loose_q = tuple(sorted((k, v) for k, v in query if k not in ("sni", "encryption", "path")))
-    loose = (scheme, host, loose_q)
-    return (exact, loose)
+    qpath = dict(query).get("path", path)
+    loose = (scheme, host, port, qpath, loose_q)
+    # fuzzy：旧版 loose（scheme/host + 其余 query），只在 loose 命中不到时用，
+    # 且多候选时必须按 port/path/frag/sni 决出唯一胜出者，平局不认。
+    fuzzy = (scheme, host, loose_q)
+    return (exact, loose, fuzzy)
 
 def qt_key(parsed):
     # 临时隧道链接：域名会变，按 协议+备注 匹配
@@ -5665,8 +5865,10 @@ def load_sources():
                 parsed = split_url(line)
                 if parsed is None:
                     continue
-                ex, lo = keys(parsed)
-                entries.append({"exact": ex, "loose": lo, "qt": qt_key(parsed), "scheme": parsed[0], "line": line})
+                ex, lo, fz = keys(parsed)
+                entries.append({"exact": ex, "loose": lo, "fuzzy": fz,
+                                "qt": qt_key(parsed), "scheme": parsed[0], "line": line,
+                                "disc": _disc(parsed)})
     return entries
 
 def traffic_line_for(username):
@@ -5705,7 +5907,48 @@ def traffic_line_for(username):
     safe = urllib.parse.quote(remark)
     return f"vless://00000000-0000-0000-0000-000000000000@127.0.0.1:10000?encryption=none&security=none&type=tcp#{safe}"
 
+def qt_live_identities(url_dir):
+    # P2-13b：QT 入站是否还存在。专用入站看 quick/*.dedicated 标记，
+    # 非专用入站看 /etc/systemd/system/cf-quick-*.service 单元文件；
+    # 两者都在 qt_remove（删入站）时删掉，qt_stop（停隧道）时都保留。
+    # SB_QT_UNIT_DIR 仅供隔离测试覆盖单元目录，生产默认 /etc/systemd/system。
+    live = set()
+    work_dir = os.path.dirname(url_dir.rstrip("/"))
+    try:
+        for name in os.listdir(os.path.join(work_dir, "quick")):
+            if name.endswith(".dedicated"):
+                base = name[:-len(".dedicated")]
+                if "-" in base:
+                    t, n = base.rsplit("-", 1)
+                    if n.isdigit():
+                        live.add((t, n))
+    except Exception:
+        pass
+    try:
+        for name in os.listdir(os.environ.get("SB_QT_UNIT_DIR", "/etc/systemd/system")):
+            if name.startswith("cf-quick-") and name.endswith(".service") \
+                    and name != "cf-quick-watchdog.service":
+                base = name[len("cf-quick-"):-len(".service")]
+                if "-" in base:
+                    t, n = base.rsplit("-", 1)
+                    if n.isdigit():
+                        live.add((t, n))
+    except Exception:
+        pass
+    return live
+
+def qt_line_may_return(oq, live):
+    # 备注带入站编号的非专用隧道行：只认该入站还存在；
+    # 不带编号的专用隧道行（或旧版备注）：任一 QT 入站存在即可。
+    frag = oq[1] or ""
+    m = re.search(r"临时隧道-(.+)-(\d+)\s*$", frag) \
+        or re.search(r"QuickTunnel-(.+)-(\d+)\s*$", frag)
+    if m:
+        return (m.group(1), m.group(2)) in live
+    return len(live) > 0
+
 sources = load_sources()
+qt_live = qt_live_identities(url_dir)
 for user_dir_name in sorted(os.listdir(url_dir)):
     user_dir = os.path.join(url_dir, user_dir_name)
     if not os.path.isdir(user_dir):
@@ -5741,7 +5984,7 @@ for user_dir_name in sorted(os.listdir(url_dir)):
             _scheme = old.split("://", 1)[0] if "://" in old else "?"
             print(f"警告：用户 {user_dir_name} 的订阅有 1 条无法解析的链接（{_scheme}），已跳过")
             continue
-        ex, lo = keys(parsed)
+        ex, lo, fz = keys(parsed)
         hit = None
         for i, e in enumerate(sources):
             if i in used_idx:
@@ -5756,6 +5999,31 @@ for user_dir_name in sorted(os.listdir(url_dir)):
                 if e["loose"] == lo:
                     hit = i
                     break
+        if hit is None and fz is not None:
+            # fuzzy 兜底（P1-1：单站改路径/改端口后节点不消失）：只认唯一候选；
+            # 多候选时按 port/path/frag/sni 计分，唯一最高分才认，平局不认，
+            # 宁可丢弃告警也不串到别的入站。
+            cands = [i for i, e in enumerate(sources)
+                     if i not in used_idx and e["fuzzy"] == fz]
+            if len(cands) == 1:
+                hit = cands[0]
+            elif len(cands) > 1:
+                oport, opath, ofrag, osni = _disc(parsed)
+                best = None
+                best_score = -1
+                tie = False
+                for i in cands:
+                    d = sources[i]["disc"]
+                    score = (1 if d[0] == oport else 0) \
+                          + (1 if d[1] == opath else 0) \
+                          + (1 if d[2] == ofrag else 0) \
+                          + (1 if d[3] == osni else 0)
+                    if score > best_score:
+                        best, best_score, tie = i, score, False
+                    elif score == best_score:
+                        tie = True
+                if not tie and best is not None:
+                    hit = best
         oq = qt_key(parsed)
         if hit is None and oq is not None:
             for i, e in enumerate(sources):
@@ -5771,8 +6039,14 @@ for user_dir_name in sorted(os.listdir(url_dir)):
                     hit = i
                     break
         if hit is None:
-            if oq is not None:
+            if oq is not None and qt_line_may_return(oq, qt_live):
                 pending.append(old)
+                continue
+            if oq is not None:
+                # P2-13b：QT 入站已删（无 dedicated 标记、无服务单元），旧隧道行
+                # 不再暂存进 qtpending，否则建新隧道后会按备注复活。
+                dropped += 1
+                print(f"警告：用户 {user_dir_name} 的订阅移除了 1 条已删除临时隧道的节点链接")
                 continue
             dropped += 1
             continue
@@ -5911,6 +6185,8 @@ enable_ws_cdn() {
     local inbound_number="$4"
     local uuid=""
     local password=""
+    local decryption=""
+    local enc="none"
     local ws_path=""
     local origin_port=""
     local domain=""
@@ -5935,6 +6211,9 @@ enable_ws_cdn() {
     password=$(jq -r '.inbounds[0].users[0].password // empty' "$config_file" 2>/dev/null)
     ws_path=$(jq -r '.inbounds[0].transport.path // empty' "$config_file" 2>/dev/null)
     origin_port=$(jq -r '.inbounds[0].listen_port // empty' "$config_file" 2>/dev/null)
+    # VLESS 加密：面板开加密后 decryption 写在入站配置里，链接里的 encryption 必须跟它走；没有就是经典 VLESS，用 none。
+    decryption=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
+    enc="${decryption:-none}"
     case "$inbound_type" in
         vless-ws|vmess-ws|vless-xhttp|xhttp-udp-tls)
             if [ -z "$uuid" ]; then
@@ -6029,7 +6308,7 @@ fi
     node_remark_enc=$(printf '%s' "$node_remark_cdn" | jq -sRr @uri)
     case "$inbound_type" in
         vless-ws)
-            cdn_url="vless://${uuid}@${CFIP}:443?ed=2048&eh=Sec-WebSocket-Protocol&encryption=none&security=tls&sni=${domain}&type=ws&host=${domain}&path=${ws_path}?ed=2048#${node_remark_enc}"
+            cdn_url="vless://${uuid}@${CFIP}:443?ed=2048&eh=Sec-WebSocket-Protocol&encryption=${enc}&security=tls&sni=${domain}&type=ws&host=${domain}&path=${ws_path}?ed=2048#${node_remark_enc}"
             ;;
         vmess-ws)
             local vmess_json=""
@@ -6037,7 +6316,7 @@ fi
             cdn_url="vmess://$(printf '%s' "$vmess_json" | base64 -w0)"
             ;;
 		vless-xhttp|xhttp-udp-tls)
-            cdn_url="vless://${uuid}@${CFIP}:443?encryption=none&security=tls&sni=${domain}&type=xhttp&host=${domain}&path=${ws_path}#${node_remark_enc}"
+            cdn_url="vless://${uuid}@${CFIP}:443?encryption=${enc}&security=tls&sni=${domain}&type=xhttp&host=${domain}&path=${ws_path}#${node_remark_enc}"
             ;;
         *)
             red "当前入站类型不支持 CDN：$inbound_type"
@@ -6050,6 +6329,9 @@ fi
         sed -i "/#${node_remark_enc}$/d" "$url_file"
     fi
     echo "$cdn_url" >> "$url_file"
+    # P2-13c：把 CDN 域名记到入站配置旁的 .cdn 记录文件，供删除时按配置查找，
+    # 不再只靠链接备注匹配（备注改了也能找到；删入站时随配置文件一起删）。
+    printf '%s\n' "$domain" > "$(dirname "$config_file")/${inbound_type}-${inbound_number}.cdn"
     update_sub_file
     if [ "$cdn_ok" -eq 0 ]; then
         red "CDN 配置未完成：DNS、SSL 或回源规则有步骤失败，订阅链接已更新但 CDN 可能不可用"
@@ -6074,6 +6356,7 @@ enable_ws_argo() {
     local inbound_type="$3"
     local inbound_number="$4"
     local uuid password ws_path origin_port domain
+    local decryption="" enc="none"
     local node_remark node_remark_enc
     local argo_url url_file
 	generate_vars
@@ -6081,6 +6364,9 @@ enable_ws_argo() {
     password=$(jq -r '.inbounds[0].users[0].password // empty' "$config_file" 2>/dev/null)
     ws_path=$(jq -r '.inbounds[0].transport.path // empty' "$config_file" 2>/dev/null)
     origin_port=$(jq -r '.inbounds[0].listen_port // empty' "$config_file" 2>/dev/null)
+    # VLESS 加密：面板开加密后 decryption 写在入站配置里，链接里的 encryption 必须跟它走；没有就是经典 VLESS，用 none。
+    decryption=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
+    enc="${decryption:-none}"
     if [ -z "$origin_port" ] || [ "$origin_port" = "null" ]; then
         red "未获取到入站端口！"
         read -rp "按回车返回..." _
@@ -6129,7 +6415,7 @@ enable_ws_argo() {
         vless-ws)
             node_remark="${isp}Tunnel-vless-ws"
             node_remark_enc=$(echo -n "$node_remark" | jq -sRr @uri)
-            argo_url="vless://${uuid}@${CFIP}:443?ed=2048&eh=Sec-WebSocket-Protocol&encryption=none&security=tls&sni=${domain}&type=ws&host=${domain}&path=${ws_path}?ed=2048#${node_remark_enc}"
+            argo_url="vless://${uuid}@${CFIP}:443?ed=2048&eh=Sec-WebSocket-Protocol&encryption=${enc}&security=tls&sni=${domain}&type=ws&host=${domain}&path=${ws_path}?ed=2048#${node_remark_enc}"
             ;;
         vmess-ws)
             node_remark="${isp}Tunnel-vmess-ws"
@@ -6139,7 +6425,7 @@ enable_ws_argo() {
 	  vless-xhttp|xhttp-udp-tls)
             node_remark="${isp}Tunnel-vless-xhttp"
             node_remark_enc=$(echo -n "$node_remark" | jq -sRr @uri)
-            argo_url="vless://${uuid}@${CFIP}:443?encryption=none&security=tls&sni=${domain}&type=xhttp&alpn=h3&host=${domain}&path=${ws_path}#${node_remark_enc}"
+            argo_url="vless://${uuid}@${CFIP}:443?encryption=${enc}&security=tls&sni=${domain}&type=xhttp&alpn=h3&host=${domain}&path=${ws_path}#${node_remark_enc}"
             ;;
         *)
             red "当前入站类型不支持 Tunnel：${inbound_type}"
@@ -6247,6 +6533,7 @@ PY
 qt_refresh_url() {
     local config_file="$1" inbound_type="$2" inbound_number="$3"
     local domain="" i uuid password ws_path node_remark node_remark_enc qt_url url_file
+    local decryption="" enc="none"
     for i in $(seq 1 40); do
         domain=$(qt_get_domain "$inbound_type" "$inbound_number")
         [ -n "$domain" ] && break
@@ -6259,6 +6546,16 @@ qt_refresh_url() {
     ws_path=$(jq -r '.inbounds[0].transport.path // empty' "$config_file" 2>/dev/null)
     { [ -z "$ws_path" ] || [ "$ws_path" = "null" ]; } && ws_path="/"
     [[ "$ws_path" != /* ]] && ws_path="/$ws_path"
+    # VLESS 加密：面板开加密后 decryption 写在入站配置里，链接里的 encryption 必须跟它走；没有就是经典 VLESS，用 none。
+    decryption=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
+    enc="${decryption:-none}"
+    # P1-5：先校验凭证再拼链接。vless-ws/vmess-ws/vless-xhttp/xhttp-udp-tls 的凭证都是
+    # users[0].uuid（vmess 同样用 uuid 作 id；password 只属于 trojan/shadowsocks/tuic）；
+    # UUID 为空说明配置损坏或字段缺失，直接失败，不生成 vless://@… 坏链接、不写订阅。
+    if [ -z "$uuid" ]; then
+        red "未获取到 UUID，入站配置损坏或字段缺失，不生成临时隧道链接"
+        return 1
+    fi
     if qt_is_dedicated "$inbound_type" "$inbound_number"; then
         node_remark="${isp}临时隧道"
     else
@@ -6267,12 +6564,16 @@ qt_refresh_url() {
     node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
     case "$inbound_type" in
         vless-ws)
-            qt_url="vless://${uuid}@${CFIP}:443?ed=2048&eh=Sec-WebSocket-Protocol&encryption=none&security=tls&sni=${domain}&type=ws&host=${domain}&path=${ws_path}?ed=2048#${node_remark_enc}" ;;
+            qt_url="vless://${uuid}@${CFIP}:443?ed=2048&eh=Sec-WebSocket-Protocol&encryption=${enc}&security=tls&sni=${domain}&type=ws&host=${domain}&path=${ws_path}?ed=2048#${node_remark_enc}" ;;
         vmess-ws)
             local vm="{ \"v\": \"2\", \"ps\": \"${node_remark}\", \"add\": \"${CFIP}\", \"port\": \"443\", \"id\": \"${uuid}\", \"aid\": \"0\", \"encryption\": \"auto\", \"net\": \"ws\", \"type\": \"auto\", \"host\": \"${domain}\", \"path\": \"${ws_path}?ed=2048\", \"tls\": \"tls\", \"sni\": \"${domain}\", \"alpn\": \"\", \"fp\": \"firefox\", \"allowInsecure\": false }"
             qt_url="vmess://$(printf '%s' "$vm" | base64 -w0)" ;;
         vless-xhttp)
-            qt_url="vless://${uuid}@${CFIP}:443?encryption=none&security=tls&sni=${domain}&type=xhttp&host=${domain}&path=${ws_path}#${node_remark_enc}" ;;
+            qt_url="vless://${uuid}@${CFIP}:443?encryption=${enc}&security=tls&sni=${domain}&type=xhttp&host=${domain}&path=${ws_path}#${node_remark_enc}" ;;
+        xhttp-udp-tls)
+            # 与 Argo 分支同格式：xhttp-udp-tls 入站 TLS 要求 alpn h3；隧道回源走 https（qt_write_unit 已处理）。
+            # 注意：trycloudflare 会缓冲 HTTP 流式响应，XHTTP 下行可能收不到数据——与已有的 vless-xhttp 分支同限。
+            qt_url="vless://${uuid}@${CFIP}:443?encryption=${enc}&security=tls&sni=${domain}&type=xhttp&alpn=h3&host=${domain}&path=${ws_path}#${node_remark_enc}" ;;
         *) red "不支持的入站类型: ${inbound_type}"; return 1 ;;
     esac
     URL_DIR="${URL_DIR:-${work_dir}/url}"
@@ -6445,6 +6746,54 @@ qt_remove() {
     qt_stop "$config_file" "$inbound_type" "$inbound_number" >/dev/null 2>&1
     rm -f "/etc/systemd/system/${name}.service" "${QT_DIR}/${name}.log" "${QT_DIR}/${name}.fail" "${QT_DIR}/${inbound_type}-${inbound_number}.dedicated"
     systemctl daemon-reload
+}
+# 删除 QT 入站时清理各用户订阅目录下的 -qtpending 暂存文件（P2-13b）：
+# 暂存行是隧道停止时 refresh 为“隧道恢复后放回”留的；入站删了就不会再恢复，
+# 不清掉的话，之后新建 QT 入站会在 refresh 时按备注把旧行复活。
+# 只清属于被删入站的行：带编号的非专用行按“临时隧道-<类型>-<编号>”认；
+# 不带编号的专用行（备注就是“<isp>临时隧道”）只有被删的是专用入站时才清，
+# 其他入站的暂存行必须留着（隧道停止时还要靠它恢复）。
+clear_qtpending_files() {
+    local inbound_type="$1" inbound_number="$2" is_dedicated="${3:-0}"
+    local _url_dir="${URL_DIR:-${work_dir}/url}"
+    [ -d "$_url_dir" ] || return 0
+    python3 - "$_url_dir" "$inbound_type" "$inbound_number" "$is_dedicated" <<'PY'
+import base64, json, os, re, sys, urllib.parse
+url_dir, itype, inum, is_ded = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+def remark(line):
+    line = line.strip()
+    if line.startswith("vmess://"):
+        b = line[8:].split("#", 1)[0]
+        try:
+            return json.loads(base64.b64decode(b + "=" * (-len(b) % 4)).decode("utf-8")).get("ps", "")
+        except Exception:
+            return ""
+    return urllib.parse.unquote(line.split("#", 1)[1]) if "#" in line else ""
+def belongs_to_deleted(ps):
+    if "临时隧道" not in ps and "QuickTunnel-" not in ps:
+        return False
+    m = re.search(r"临时隧道-(.+)-(\d+)\s*$", ps) or re.search(r"QuickTunnel-(.+)-(\d+)\s*$", ps)
+    if m:
+        return m.group(1) == itype and m.group(2) == inum
+    return is_ded
+for name in sorted(os.listdir(url_dir)):
+    ud = os.path.join(url_dir, name)
+    if not os.path.isdir(ud):
+        continue
+    for fn in sorted(os.listdir(ud)):
+        if not fn.endswith("-qtpending"):
+            continue
+        p = os.path.join(ud, fn)
+        with open(p, encoding="utf-8", errors="ignore") as f:
+            lines = [ln.rstrip("\n") for ln in f]
+        kept = [ln for ln in lines if ln.strip() and not belongs_to_deleted(remark(ln))]
+        if kept:
+            with open(p, "w", encoding="utf-8") as f:
+                for ln in kept:
+                    f.write(ln + "\n")
+        else:
+            os.remove(p)
+PY
 }
 # 重置 UUID 和 WS 路径
 qt_reset_credentials() {
@@ -6669,6 +7018,16 @@ get_inbound_cdn_domain() {
     local line=""
     local decoded=""
     local _sni=""
+    # P2-13c：优先读入站配置旁的 CDN 域名记录（enable_ws_cdn 建 CDN 时写入的
+    # .cdn 文件）；无记录时才回退到备注匹配（兼容此次修复前已建的 CDN 入站）。
+    local _cdn_file="${CONF_DIR:-${work_dir}/conf}/${inbound_type}-${inbound_number}.cdn"
+    if [ -f "$_cdn_file" ]; then
+        cdn_domain=$(head -n1 "$_cdn_file" 2>/dev/null | tr -d '[:space:]')
+        if [ -n "$cdn_domain" ]; then
+            printf '%s\n' "$cdn_domain"
+            return 0
+        fi
+    fi
     [ -f "$url_file" ] || return 1
     case "$inbound_type" in
         vless-ws|vless-xhttp|xhttp-udp-tls)
@@ -7910,6 +8269,7 @@ add_inbound() {
     local engine="$2"
     local inbound_number
     local config_file
+    local enc="none"
 	uuid=$(cat /proc/sys/kernel/random/uuid)
     uuid99=$(cat /proc/sys/kernel/random/uuid)
     tuic_port=$(get_available_port udp)
@@ -8006,7 +8366,10 @@ EOF
 	node_remark="${isp}vless_tcp_reality"
 	node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
 	add_v2ray_api_user "vless-reality-user${inbound_number}"
-    url="vless://${uuid}@${server_ip}:${xtls_reality}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.iij.ad.jp&fp=firefox&pbk=${public_key}&sid=${short_id}&type=tcp&headerType=none#${node_remark_enc}"
+    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
+    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
+    enc="${enc:-none}"
+    url="vless://${uuid}@${server_ip}:${xtls_reality}?encryption=${enc}&flow=xtls-rprx-vision&security=reality&sni=www.iij.ad.jp&fp=firefox&pbk=${public_key}&sid=${short_id}&type=tcp&headerType=none#${node_remark_enc}"
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file
@@ -8205,7 +8568,10 @@ EOF
 	node_remark="${isp}http_reality"
 	node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
 	add_v2ray_api_user "http-reality-user${inbound_number}"
-    url="vless://${uuid}@${server_ip}:${h2_reality}?encryption=none&security=reality&sni=www.iij.ad.jp&fp=firefox&pbk=${public_key}&sid=${short_id}&type=http#${node_remark_enc}"
+    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
+    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
+    enc="${enc:-none}"
+    url="vless://${uuid}@${server_ip}:${h2_reality}?encryption=${enc}&security=reality&sni=www.iij.ad.jp&fp=firefox&pbk=${public_key}&sid=${short_id}&type=http#${node_remark_enc}"
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file
@@ -8270,7 +8636,10 @@ EOF
 	node_remark="${isp}grpc_reality"
 	node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
 	add_v2ray_api_user "grpc-reality-user${inbound_number}"
-    url="vless://${uuid}@${server_ip}:${grpc_reality}?encryption=none&security=reality&sni=www.iij.ad.jp&fp=firefox&pbk=${public_key}&sid=${short_id}&type=grpc&serviceName=grpc#${node_remark_enc}"
+    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
+    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
+    enc="${enc:-none}"
+    url="vless://${uuid}@${server_ip}:${grpc_reality}?encryption=${enc}&security=reality&sni=www.iij.ad.jp&fp=firefox&pbk=${public_key}&sid=${short_id}&type=grpc&serviceName=grpc#${node_remark_enc}"
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file
@@ -8446,7 +8815,10 @@ EOF
 	node_remark="${isp}vless_xhttp_reality"
 	node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
 	add_v2ray_api_user "xhttp-reality-user${inbound_number}"
-    url="vless://${uuid}@${server_ip}:${xray_xhttp_reality}?encryption=none&flow=&security=reality&sni=www.iij.ad.jp&fp=firefox&pbk=${public_key}&sid=${short_id}&type=xhttp&path=/sssisuiu-xhttp&mode=auto#${node_remark_enc}"	
+    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
+    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
+    enc="${enc:-none}"
+    url="vless://${uuid}@${server_ip}:${xray_xhttp_reality}?encryption=${enc}&flow=&security=reality&sni=www.iij.ad.jp&fp=firefox&pbk=${public_key}&sid=${short_id}&type=xhttp&path=/sssisuiu-xhttp&mode=auto#${node_remark_enc}"	
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file
@@ -8499,10 +8871,13 @@ EOF
     fi
     node_remark="${isp}xhttp"
     node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
+    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
+    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
+    enc="${enc:-none}"
     if [[ "$xhttp_tls" == "true" ]]; then
-        url="vless://${uuid}@${server_ip}:${xhttp_port}?encryption=none&security=tls&sni=${domain}&type=xhttp&path=${xhttp_path}#${node_remark_enc}"
+        url="vless://${uuid}@${server_ip}:${xhttp_port}?encryption=${enc}&security=tls&sni=${domain}&type=xhttp&path=${xhttp_path}#${node_remark_enc}"
     else
-        url="vless://${uuid}@${server_ip}:${xhttp_port}?encryption=none&security=none&type=xhttp&path=${xhttp_path}#${node_remark_enc}"
+        url="vless://${uuid}@${server_ip}:${xhttp_port}?encryption=${enc}&security=none&type=xhttp&path=${xhttp_path}#${node_remark_enc}"
     fi
     # 策略（P1-6）：本分支不调 allow_port；无 TLS 节点默认不放行端口，只有 socks5 放行。
     add_v2ray_api_user "vless-xhttp-user${inbound_number}"
@@ -8558,7 +8933,10 @@ EOF
 	allow_port "$xhttp_udptls_port/udp" >/dev/null 2>&1
     node_remark="${isp}xhttp-udptsl"
     node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
-    url="vless://${uuid}@${server_ip}:${xhttp_udptls_port}?encryption=none&security=tls&sni=${domain}&type=xhttp&alpn=h3&path=${xhttp_path}#${node_remark_enc}"
+    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
+    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
+    enc="${enc:-none}"
+    url="vless://${uuid}@${server_ip}:${xhttp_udptls_port}?encryption=${enc}&security=tls&sni=${domain}&type=xhttp&alpn=h3&path=${xhttp_path}#${node_remark_enc}"
     add_v2ray_api_user "vless-xhttp-udptls-user${inbound_number}"
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
@@ -8605,7 +8983,10 @@ EOF
 	node_remark="${isp}vless_tcp_tls"
 	node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
 	add_v2ray_api_user "vless-tcp-tls-user${inbound_number}"
-    url="vless://${uuid}@${domain:-$server_ip}:${vless_tcp_tls}?encryption=none&security=tls&sni=${domain:-$server_ip}&type=tcp#${node_remark_enc}"
+    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
+    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
+    enc="${enc:-none}"
+    url="vless://${uuid}@${domain:-$server_ip}:${vless_tcp_tls}?encryption=${enc}&security=tls&sni=${domain:-$server_ip}&type=tcp#${node_remark_enc}"
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file
@@ -8785,10 +9166,13 @@ EOF
     fi
     vless_remark="${isp}vless_ws"
     vless_remark_enc=$(printf '%s' "$vless_remark" | jq -sRr @uri)
+    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
+    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
+    enc="${enc:-none}"
     if [[ "$vless_tls" == "true" ]]; then
-    url="vless://${uuid}@${server_ip}:${vless_ws_port}?ed=2048&eh=Sec-WebSocket-Protocol&encryption=none&security=tls&sni=${domain}&type=ws&path=${vless_path}?ed=2048#${vless_remark_enc}"
+    url="vless://${uuid}@${server_ip}:${vless_ws_port}?ed=2048&eh=Sec-WebSocket-Protocol&encryption=${enc}&security=tls&sni=${domain}&type=ws&path=${vless_path}?ed=2048#${vless_remark_enc}"
     else
-    url="vless://${uuid}@${server_ip}:${vless_ws_port}?ed=2048&eh=Sec-WebSocket-Protocol&encryption=none&security=none&type=ws&path=${vless_path}?ed=2048#${vless_remark_enc}"
+    url="vless://${uuid}@${server_ip}:${vless_ws_port}?ed=2048&eh=Sec-WebSocket-Protocol&encryption=${enc}&security=none&type=ws&path=${vless_path}?ed=2048#${vless_remark_enc}"
     fi
     # 策略（P1-6）：本分支不调 allow_port；无 TLS 节点默认不放行端口，只有 socks5 放行。
     add_v2ray_api_user "vless-ws-user${inbound_number}"
@@ -9972,8 +10356,15 @@ delete_inbound() {
     echo
     read -rp "输入 y 确认删除: " confirm
     [ "$confirm" = "y" ] || return 1
-    if qt_exists "$inbound_type" "$inbound_number"; then
-        qt_remove "$config_file" "$inbound_type" "$inbound_number"
+    # P2-13b：删 QT 入站时清理属于该入站的 -qtpending 暂存行（见 clear_qtpending_files），
+    # 否则 refresh 会把已删入站的旧隧道行一直暂存，建新隧道后按备注复活。
+    # 注意只在真正删入站时清：qt_switch_protocol 也调 qt_remove，但那是换协议不是删除，
+    # 暂存行要留着等新隧道起来后放回，所以清理只做在这里，不放进 qt_remove。
+    local _is_qt_dedicated=0
+    if qt_exists "$inbound_type" "$inbound_number" || qt_is_dedicated "$inbound_type" "$inbound_number"; then
+        qt_is_dedicated "$inbound_type" "$inbound_number" && _is_qt_dedicated=1
+        qt_exists "$inbound_type" "$inbound_number" && qt_remove "$config_file" "$inbound_type" "$inbound_number"
+        clear_qtpending_files "$inbound_type" "$inbound_number" "$_is_qt_dedicated"
     fi
     if [ ! -f "$config_file" ]; then
         red "错误：配置文件不存在，删除取消。"
@@ -9986,7 +10377,20 @@ delete_inbound() {
         if [[ -n "$cdn_domain" ]]; then
             reading "检测到此入站存在 CDN：${cdn_domain}，是否同时删除 CDN 回源规则和 DNS 记录？(y/N): " delete_cdn
             if [[ "$delete_cdn" =~ ^[Yy]$ ]]; then
-                cf_remove_cdn_rules "$cdn_domain"
+                # P2-13c：检查返回值，失败要报错，不要静默成功。
+                if ! cf_remove_cdn_rules "$cdn_domain"; then
+                    red "警告：CDN 回源规则/DNS 删除失败（${cdn_domain}），请在 Cloudflare 控制台手动检查清理"
+                fi
+            fi
+        fi
+        # P2-13a：删除属于该入站的 Argo Tunnel 路由（按监听端口+路径反查，
+        # 无路由时直接跳过；失败只告警，不阻塞入站删除）。
+        local _argo_port="" _argo_path=""
+        _argo_port=$(jq -r '.inbounds[0].listen_port // empty' "$config_file" 2>/dev/null)
+        _argo_path=$(jq -r '.inbounds[0].transport.path // "/"' "$config_file" 2>/dev/null)
+        if [[ -n "$_argo_port" && "$_argo_port" != "null" ]]; then
+            if ! cf_remove_tunnel_route "$_argo_port" "$_argo_path"; then
+                red "警告：Argo Tunnel 路由删除失败（端口 ${_argo_port}），请在 Cloudflare 控制台手动检查清理"
             fi
         fi
         ;;
@@ -10034,6 +10438,7 @@ delete_inbound() {
         fi
     done
 	rm -f "$config_file"
+    rm -f "$(dirname "$config_file")/${inbound_type}-${inbound_number}.cdn"
     rm -f "$url_file"
     update_sub_file
     refresh_user_subscriptions
@@ -13183,14 +13588,29 @@ _set_cloudflared_edge_ip() {
         rm -f "$tmp"
         return 1
     fi
-    if systemctl reload sing-box 2>/dev/null; then
+    # 重载与 manage_singbox 菜单“重载”项同款分流：先 systemctl，失败
+    # 再试 rc-service；只有两者都不可用/都失败时才回滚。原来只走
+    # systemctl，OpenRC 系统上切换 Tunnel 连接 IP 必然失败回滚。
+    local _reloaded=0
+    if command_exists systemctl; then
+        systemctl reload sing-box 2>/dev/null && _reloaded=1
+    fi
+    if [ "$_reloaded" = 0 ] && command -v rc-service >/dev/null 2>&1; then
+        rc-service sing-box reload 2>/dev/null && _reloaded=1
+    fi
+    if [ "$_reloaded" = 1 ]; then
         green "隧道连接 IP 已切换为：${label}"
         rm -f "$bak"
         return 0
     fi
     red "隧道连接 IP 切换失败（重载失败，已回滚原配置）"
     mv -f "$bak" "$cf_file"
-    systemctl reload sing-box >/dev/null 2>&1 || true
+    # 回滚后把运行中的服务重载回旧配置，同样先 systemctl 再 rc-service。
+    if command_exists systemctl; then
+        systemctl reload sing-box >/dev/null 2>&1 || true
+    elif command -v rc-service >/dev/null 2>&1; then
+        rc-service sing-box reload >/dev/null 2>&1 || true
+    fi
     rm -f "$tmp"
     return 1
 }
