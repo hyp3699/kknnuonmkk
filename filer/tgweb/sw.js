@@ -17,7 +17,9 @@
 
 const ENC_VERSION = 1;
 const DEFAULT_FRAME = 512 * 1024;      // 每帧明文 512KB，和 Telethon 单块对齐
-const DEFAULT_CAP = 2 * 1024 * 1024;     // 单次请求明文上限（2MB = 4 帧），和 app.py 的 ENC_CAP 一致
+const DEFAULT_CAP = 2 * 1024 * 1024;     // 服务端没给 cap 时的单次请求明文上限（老版本 app.py 是 2MB）
+const FIRST_SEG = 2 * 1024 * 1024;       // 每次响应的第一段只要 2MB：起播/拖动后出画面快
+const SW_WINDOW = 32 * 1024 * 1024;      // SW 给 <video> 的单次响应上限（只在浏览器内部，不出网），后面的段按服务端 cap（默认 8MB）一段段要
                                          // 大了会被 Cloudflare 边缘缓冲/524，起播就卡死
 const KEY_TTL = 5 * 60 * 1000;         // 会话密钥在 SW 内存里留 5 分钟
 const META_TTL = 60 * 1000;            // 视频大小/mime 缓存 1 分钟
@@ -255,7 +257,7 @@ function parseRange(header, total, cap) {
   if (end > total - 1) end = total - 1;
   // 单次最多 cap（服务端 ENC_CAP 同一个值）：闭合 Range 也一样截。
   // 浏览器要多的话会拿着 206 的 Content-Range 接着要下一段，和原来 /stream 的行为一致。
-  const limit = cap || DEFAULT_CAP;
+  const limit = Math.max(SW_WINDOW, cap || DEFAULT_CAP);
   if (end - start + 1 > limit) end = start + limit - 1;
   out.ranged = true;
   out.start = start;
@@ -374,7 +376,9 @@ async function* framePlaintext(ctx) {
   let cur = ctx.start;
   while (cur <= ctx.end) {
     const F = (state.keys && state.keys.frame) || DEFAULT_FRAME;
-    let segEnd = Math.min(ctx.end, cur + ((state.keys && state.keys.cap) || DEFAULT_CAP) - 1);
+    const CAP = (state.keys && state.keys.cap) || DEFAULT_CAP;
+    // 第一段 2MB（起播快），后面用服务端上限（默认 8MB，大段摊薄每次请求的冷启动开销）
+    let segEnd = Math.min(ctx.end, cur + (cur === ctx.start ? Math.min(FIRST_SEG, CAP) : CAP) - 1);
     // 段尾尽量落在帧边界上：下一段正好从帧首开始，不会把同一帧重复下一遍
     if (segEnd < ctx.end) {
       const aligned = Math.floor((segEnd + 1) / F) * F - 1;

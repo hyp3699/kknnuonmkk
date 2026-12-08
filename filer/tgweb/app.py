@@ -54,7 +54,12 @@ ENC_FRAME = 512 * 1024
 # 这正是“显示加密传输但视频卡死播不出”的直接原因。2MB 只要一两秒就能整段送达，
 # 就算中间任何一层把整个响应体缓冲下来也能很快起播；不够的部分 <video> 会自己接着要下一段
 # （后者由 sw.js 按 cap 分段连续拉，播放不受影响）。
-ENC_CAP = 2 * 1024 * 1024
+# 2.5.30：改成可配置，默认 8MB（TG_ENC_CAP_MB，1~32）。sw.js 每次响应第一段仍只要 2MB（起播快），
+# 后面的段才用这个上限，大段摊薄每次请求的冷启动开销（CDN 往返 + Telegram 首块延迟）。
+try:
+    ENC_CAP = max(1, min(32, int(os.environ.get("TG_ENC_CAP_MB", "8") or 8))) * 1024 * 1024
+except ValueError:
+    ENC_CAP = 8 * 1024 * 1024
 # strict（默认）：只允许加密流，/stream 直接 403（最严格；老浏览器/无痕等没有 Service Worker
 #   的环境就看不了视频，这是有意的取舍，防止任何情况下静默回落明文）；
 # auto：能走加密就走，Service Worker 不可用（老 iOS / 无痕）时自动回落明文 /stream；
