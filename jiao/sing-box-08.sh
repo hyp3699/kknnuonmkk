@@ -4986,8 +4986,11 @@ hy2_port_hopping() {
     fi
     if [ -f "$url_file" ]; then
         old_url=$(cat "$url_file")
-        old_obfs=$(printf '%s' "$old_url" | grep -oP 'obfs=gecko&obfs-password=[^&#]+&obfs-min=[^&#]+&obfs-max=[^&#]+' | head -n1)
+        old_obfs=$(hy2_obfs_link_param "$old_url")
     fi
+    [ -z "$old_obfs" ] && old_obfs=$(hy2_obfs_param_from_config "$config_file")
+    local old_obfs_type=""
+    [ -n "$old_obfs" ] && old_obfs_type=$(hy2_obfs_label "$(printf '%s' "$old_obfs" | grep -oP '^obfs=\K[^&#]+')")
     clear
     green "================ Hysteria2 端口跳跃 ================"
     echo
@@ -4995,9 +4998,9 @@ hy2_port_hopping() {
     green "配置：${config_file}"
     green "监听端口：${listen_port}"
     if [ -n "$old_obfs" ]; then
-        green "检测到 Gecko 混淆：保留现有混淆参数"
+        green "混淆：${old_obfs_type}"
     else
-        yellow "未检测到 Gecko 混淆"
+        yellow "混淆：未开启"
     fi
     echo
     purple "端口跳跃需确保跳跃区间的端口没有被占用，NAT机请注意可用端口范围。"
@@ -5115,12 +5118,13 @@ hy2_port_hopping() {
         echo "hysteria2://${uuid}@${ip}:${listen_port}?${url_param}&alpn=h3&mport=${listen_port},${min_port}-${max_port}#${node_remark}" > "$url_file"
     fi
     update_sub_file
+    declare -F refresh_user_subscriptions >/dev/null && refresh_user_subscriptions >/dev/null 2>&1
     systemctl reload sing-box
     hy2_link=$(cat "$url_file")
     echo
     green "Hysteria2-${inbound_number} 端口跳跃已开启"
     if [ -n "$obfs_param" ]; then
-        green "已保留 Gecko 混淆参数"
+        green "已保留 ${old_obfs_type} 混淆"
     fi
     green "$hy2_link"
     green "=================================================="
@@ -5167,6 +5171,7 @@ disable_hy2_port_hopping() {
     if [ -f "$url_file" ]; then
         sed -i -E 's/&mport=[^#&]*//g;s/[?&]mport=[^#&]*//g' "$url_file"
         update_sub_file
+        declare -F refresh_user_subscriptions >/dev/null && refresh_user_subscriptions >/dev/null 2>&1
         hy2_link=$(cat "$url_file")
     fi
     systemctl reload sing-box
@@ -5183,11 +5188,18 @@ modify_hy2_obfs() {
     local engine="$2"
     local inbound_type="$3"
     local inbound_number="$4"
+    local obfs_type="${5:-gecko}"
     local url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     local obfs_pwd=""
     local old_url=""
     local mport_param=""
     local hy2_link=""
+    local obfs_name=""
+    case "$obfs_type" in
+        gecko|salamander) ;;
+        *) red "无效混淆类型"; sleep 1; return 1 ;;
+    esac
+    obfs_name=$(hy2_obfs_label "$obfs_type")
     if [ "$engine" != "sing-box" ] || [ "$inbound_type" != "hysteria2" ]; then
         red "当前入站不是 Hysteria2"
         sleep 1
@@ -5216,11 +5228,12 @@ modify_hy2_obfs() {
     old_url=$(cat "$url_file")
     mport_param=$(printf '%s' "$old_url" | grep -oP 'mport=[^#&]+' | head -n1)
     obfs_pwd=$(tr -dc 'a-zA-Z0-9' < /dev/urandom | head -c 20)
-    if ! python3 - "$config_file" "$obfs_pwd" <<'PY'
+    if ! python3 - "$config_file" "$obfs_pwd" "$obfs_type" <<'PY'
 import json
 import sys
 path = sys.argv[1]
 obfs_pwd = sys.argv[2]
+obfs_type = sys.argv[3]
 try:
     with open(path, 'r', encoding='utf-8') as f:
         data = json.load(f)
@@ -5229,12 +5242,18 @@ try:
     found = False
     for ib in data['inbounds']:
         if isinstance(ib, dict) and ib.get('type') == 'hysteria2':
-            ib['obfs'] = {
-                'type': 'gecko',
-                'password': obfs_pwd,
-                'min_packet_size': 512,
-                'max_packet_size': 1200
-            }
+            if obfs_type == 'salamander':
+                ib['obfs'] = {
+                    'type': 'salamander',
+                    'password': obfs_pwd
+                }
+            else:
+                ib['obfs'] = {
+                    'type': 'gecko',
+                    'password': obfs_pwd,
+                    'min_packet_size': 512,
+                    'max_packet_size': 1200
+                }
             found = True
     if not found:
         sys.exit(1)
@@ -5255,23 +5274,28 @@ except Exception:
     sys.exit(1)
 PY
     then
-        red "Hysteria2 Gecko 混淆配置失败"
+        red "Hysteria2 ${obfs_name} 混淆配置失败"
         sleep 1
         return 1
     fi
-    sed -i -E 's/&obfs=[^&#]+//g;s/&obfs-password=[^&#]+//g;s/&obfs-min=[^&#]+//g;s/&obfs-max=[^&#]+//g' "$url_file"
-    sed -i -E 's/&mport=[^&#]+//g' "$url_file"
-    if [ -n "$mport_param" ]; then
-        sed -i -E "s/&alpn=h3/&obfs=gecko\&obfs-password=${obfs_pwd}\&obfs-min=512\&obfs-max=1200\&alpn=h3\&${mport_param}/" "$url_file"
+    local obfs_link_param=""
+    if [ "$obfs_type" = "salamander" ]; then
+        obfs_link_param="obfs=salamander&obfs-password=${obfs_pwd}"
     else
-        sed -i -E "s/&alpn=h3/&obfs=gecko\&obfs-password=${obfs_pwd}\&obfs-min=512\&obfs-max=1200\&alpn=h3/" "$url_file"
+        obfs_link_param="obfs=gecko&obfs-password=${obfs_pwd}&obfs-min=512&obfs-max=1200"
+    fi
+    if ! hy2_link_set_obfs "$url_file" "$obfs_link_param" "$mport_param"; then
+        red "链接更新失败"
+        sleep 1
+        return 1
     fi
     update_sub_file
+    declare -F refresh_user_subscriptions >/dev/null && refresh_user_subscriptions >/dev/null 2>&1
     systemctl reload sing-box
     hy2_link=$(cat "$url_file")
     echo
     green "=================================================="
-    green "${inbound_type}-${inbound_number} Hysteria2 Gecko 混淆已开启"
+    green "${inbound_type}-${inbound_number} Hysteria2 ${obfs_name} 混淆已开启"
     green "=================================================="
     green "$hy2_link"
     green "=================================================="
@@ -5333,19 +5357,20 @@ except Exception:
     sys.exit(1)
 PY
     if [ $? -ne 0 ]; then
-        red "关闭 Gecko 混淆失败"
+        red "关闭混淆失败"
         sleep 1
         return 1
     fi
     if [ -f "$url_file" ]; then
-        sed -i -E 's/&obfs=[^&#]+//g;s/&obfs-password=[^&#]+//g;s/&obfs-min=[^&#]+//g;s/&obfs-max=[^&#]+//g' "$url_file"
+        hy2_link_set_obfs "$url_file" "" ""
         update_sub_file
+        declare -F refresh_user_subscriptions >/dev/null && refresh_user_subscriptions >/dev/null 2>&1
         hy2_link=$(cat "$url_file")
     fi
     systemctl reload sing-box
     echo
     green "=================================================="
-    green "${inbound_type}-${inbound_number} Hysteria2 Gecko 混淆已关闭"
+    green "${inbound_type}-${inbound_number} Hysteria2 混淆已关闭"
     green "=================================================="
     if [ -n "$hy2_link" ]; then
         green "$hy2_link"
@@ -5941,7 +5966,7 @@ def keys(parsed):
     # 会串行——现把 port/path 加回 loose；改路径/改端口的兜底交给下面的 fuzzy 层。
     # 注意 vless/vmess 类链接的 WS/XHTTP 路径在 path 查询参数里（URL path 为空），
     # 所以这里的 path 取查询参数 path（无则取 URL path）。
-    loose_q = tuple(sorted((k, v) for k, v in query if k not in ("sni", "encryption", "path")))
+    loose_q = tuple(sorted((k, v) for k, v in query if k not in ("sni", "encryption", "path", "obfs", "obfs-password", "obfs-min", "obfs-max", "mport")))
     qpath = dict(query).get("path", path)
     loose = (scheme, host, port, qpath, loose_q)
     # fuzzy：旧版 loose（scheme/host + 其余 query），只在 loose 命中不到时用，
@@ -9357,20 +9382,90 @@ hy2_port_hopping_enabled() {
     fi
     return 1
 }
-hy2_obfs_enabled() {
+hy2_port_hopping_range() {
+    local inbound_number="$1"
+    local hop_comment="Hysteria2_Hop_${inbound_number}"
+    local fam range=""
+    for fam in ip ip6; do
+        range=$(nft list chain "$fam" hysteria_nat prerouting 2>/dev/null | grep -F "comment \"$hop_comment\"" | grep -oP 'dport \K[0-9]+-[0-9]+' | head -n1)
+        [ -n "$range" ] && break
+    done
+    if [ -z "$range" ] && [ -n "$URL_DIR" ] && [ -f "$URL_DIR/hysteria2-${inbound_number}.txt" ]; then
+        range=$(grep -oP '[?&]mport=[0-9]+,\K[0-9]+-[0-9]+' "$URL_DIR/hysteria2-${inbound_number}.txt" | head -n1)
+    fi
+    printf '%s' "$range"
+}
+hy2_obfs_label() {
+    case "$1" in
+        gecko) printf 'Gecko' ;;
+        salamander) printf 'Salamander' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+hy2_obfs_link_param() {
+    printf '%s' "$1" | grep -oP '(?<=[?&])obfs=(gecko|salamander)(&obfs-(password|min|max)=[^&#]+)*' | head -n1
+}
+hy2_obfs_param_from_config() {
+    local config_file="$1"
+    command -v jq >/dev/null 2>&1 || return 0
+    jq -r '.inbounds[0].obfs // empty | if .type == "gecko" and (.password // "") != "" then "obfs=gecko&obfs-password=\(.password)&obfs-min=\(.min_packet_size // 512)&obfs-max=\(.max_packet_size // 1200)" elif .type == "salamander" and (.password // "") != "" then "obfs=salamander&obfs-password=\(.password)" else empty end' "$config_file" 2>/dev/null
+}
+hy2_link_set_obfs() {
+    local url_file="$1"
+    local obfs_param="$2"
+    local mport_param="$3"
+    python3 - "$url_file" "$obfs_param" "$mport_param" <<'PY'
+import os, sys, tempfile
+path, obfs, mport = sys.argv[1], sys.argv[2], sys.argv[3]
+drop = ("obfs", "obfs-password", "obfs-min", "obfs-max", "mport")
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    out = []
+    for line in lines:
+        if not line.startswith(("hysteria2://", "hy2://")) or "?" not in line:
+            out.append(line)
+            continue
+        head, rest = line.split("?", 1)
+        frag = ""
+        if "#" in rest:
+            rest, frag = rest.split("#", 1)
+            frag = "#" + frag
+        old = [p for p in rest.split("&") if p]
+        if not mport:
+            mport = next((p for p in old if p.startswith("mport=")), "")
+        params = [p for p in old if p.split("=", 1)[0] not in drop]
+        if obfs:
+            idx = next((i for i, p in enumerate(params) if p.startswith("alpn=")), len(params))
+            params[idx:idx] = obfs.split("&")
+        if mport:
+            params.append(mport)
+        out.append(head + "?" + "&".join(params) + frag)
+    fd, tmp = tempfile.mkstemp(prefix=".hy2-url-", dir=os.path.dirname(path) or ".")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+    os.replace(tmp, path)
+except Exception:
+    sys.exit(1)
+PY
+}
+hy2_obfs_type() {
     local config_file="$1"
     local inbound_type="$2"
     local inbound_number="$3"
     local url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
-    if command -v jq >/dev/null 2>&1; then
-        if jq -e '.inbounds[0].obfs.type == "gecko"' "$config_file" >/dev/null 2>&1; then
-            return 0
-        fi
+    local t=""
+    if command -v jq >/dev/null 2>&1 && [ -f "$config_file" ]; then
+        t=$(jq -r '.inbounds[0].obfs.type // empty' "$config_file" 2>/dev/null)
     fi
-    if [ -f "$url_file" ] && grep -qE '(^|[?&])obfs=gecko(&|$)' "$url_file"; then
-        return 0
+    if [ "$t" != "gecko" ] && [ "$t" != "salamander" ]; then
+        t=""
+        [ -f "$url_file" ] && t=$(grep -oP '(?<=[?&])obfs=\K(gecko|salamander)(?=&|#|$)' "$url_file" | head -n1)
     fi
-    return 1
+    printf '%s' "$t"
+}
+hy2_obfs_enabled() {
+    [ -n "$(hy2_obfs_type "$1" "$2" "$3")" ]
 }
 manage_hy2_port_hopping_menu() {
     local config_file="$1"
@@ -9384,7 +9479,9 @@ manage_hy2_port_hopping_menu() {
         green "入站：${inbound_type}-${inbound_number}"
         echo
         if hy2_port_hopping_enabled "$inbound_number"; then
-            green "当前状态：已开启"
+            local _hop_range
+            _hop_range=$(hy2_port_hopping_range "$inbound_number")
+            green "当前状态：已开启${_hop_range:+ [${_hop_range}]}"
             echo
             green "1. 修改端口跳跃"
             red "2. 关闭端口跳跃"
@@ -9431,16 +9528,17 @@ manage_hy2_obfs_menu() {
         echo
         green "入站：${inbound_type}-${inbound_number}"
         echo
-        if hy2_obfs_enabled "$config_file" "$inbound_type" "$inbound_number"; then
-            green "当前状态：已开启"
-            echo
-            green "1. 重新生成混淆"
-            red "2. 关闭混淆"
+        local _obfs_cur
+        _obfs_cur=$(hy2_obfs_type "$config_file" "$inbound_type" "$inbound_number")
+        if [ -n "$_obfs_cur" ]; then
+            green "当前状态：$(hy2_obfs_label "$_obfs_cur")"
         else
             yellow "当前状态：未开启"
-            echo
-            green "1. 开启混淆"
         fi
+        echo
+        green "1. Gecko"
+        green "2. Salamander"
+        [ -n "$_obfs_cur" ] && red "3. 关闭混淆"
         echo
         green "--------------------------------------------"
         green "0. 返回"
@@ -9448,10 +9546,13 @@ manage_hy2_obfs_menu() {
         read -rp "请选择: " choice
         case "$choice" in
             1)
-                modify_hy2_obfs "$config_file" "$engine" "$inbound_type" "$inbound_number"
+                modify_hy2_obfs "$config_file" "$engine" "$inbound_type" "$inbound_number" gecko
                 ;;
             2)
-                if hy2_obfs_enabled "$config_file" "$inbound_type" "$inbound_number"; then
+                modify_hy2_obfs "$config_file" "$engine" "$inbound_type" "$inbound_number" salamander
+                ;;
+            3)
+                if [ -n "$_obfs_cur" ]; then
                     disable_hy2_obfs "$config_file" "$engine" "$inbound_type" "$inbound_number"
                 else
                     red "无效选项"
@@ -10023,12 +10124,20 @@ manage_single_inbound() {
                 ;;
             hysteria2)
                 if hy2_port_hopping_enabled "$inbound_number"; then
-                    _mi_add green hop "端口跳跃（已开启）"
+                    local _hop_range
+                    _hop_range=$(hy2_port_hopping_range "$inbound_number")
+                    if [ -n "$_hop_range" ]; then
+                        _mi_add green hop "端口跳跃 [${_hop_range}]"
+                    else
+                        _mi_add green hop "端口跳跃（已开启）"
+                    fi
                 else
                     _mi_add yellow hop "端口跳跃（未开启）"
                 fi
-                if hy2_obfs_enabled "$config_file" "$inbound_type" "$inbound_number"; then
-                    _mi_add green obfs "混淆（已开启）"
+                local _obfs_cur
+                _obfs_cur=$(hy2_obfs_type "$config_file" "$inbound_type" "$inbound_number")
+                if [ -n "$_obfs_cur" ]; then
+                    _mi_add green obfs "混淆 [$(hy2_obfs_label "$_obfs_cur")]"
                 else
                     _mi_add yellow obfs "混淆（未开启）"
                 fi
