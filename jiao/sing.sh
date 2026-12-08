@@ -73,9 +73,6 @@ get_latest_stable() {
 get_latest_prerelease() {
     curl -s "https://api.github.com/repos/SagerNet/sing-box/releases" | grep '"tag_name":' | head -n 10 | grep -E "alpha|beta|rc" | head -n 1 | sed -E 's/.*"tag_name":\s*"([^"]+)".*/\1/'
 }
-get_latest_v2rayapi() {
-    curl -fsSL "https://api.github.com/repos/hyp3699/kknnuonmkk/releases/latest" | grep '"tag_name":' | sed -E 's/.*"tag_name":\s*"([^"]+)".*/\1/'
-}
 get_latest_xhttp_v2rayapi() {
     curl -fsSL \
         "https://api.github.com/repos/hyp3699/sssssssssssiiii/releases" |
@@ -230,52 +227,6 @@ update_sb() {
         fi
     else
         echo -e "${RED}❌ 下载失败，请检查网络环境。${RESET}"
-    fi
-    rm -rf "$tmp"
-}
-update_v2rayapi() {
-    local tag="$1"
-    [ -z "$tag" ] && return
-    local url="https://github.com/hyp3699/kknnuonmkk/releases/download/${tag}/sing-box"
-    local tmp
-    tmp=$(mktemp -d)
-    echo -e "${BLUE}▶ 正在从编译版 Release 下载 [ ${tag} ]...${RESET}"
-    if curl -fL -o "$tmp/sing-box" "$url"; then
-        if [ ! -s "$tmp/sing-box" ]; then
-            echo -e "${RED}❌ 下载文件为空。${RESET}"
-            rm -rf "$tmp"
-            return 1
-        fi
-        chmod +x "$tmp/sing-box"
-        if ! "$tmp/sing-box" version >/dev/null 2>&1; then
-            echo -e "${RED}❌ 新下载的编译版 sing-box 无法运行。${RESET}"
-            rm -rf "$tmp"
-            return 1
-        fi
-        [ -f "$SB_BIN" ] && cp "$SB_BIN" "$SB_BIN.bak" 2>/dev/null
-        mv "$tmp/sing-box" "$SB_BIN"
-        chmod +x "$SB_BIN"
-        echo -e "${BLUE}▶ 编译版需要 V2Ray API，检查并添加配置...${RESET}"
-        if ! configure_v2ray_api "enable"; then
-            echo -e "${RED}❌ V2Ray API 配置失败，正在恢复旧版本...${RESET}"
-            if [ -f "$SB_BIN.bak" ]; then
-                mv -f "$SB_BIN.bak" "$SB_BIN"
-                chmod +x "$SB_BIN"
-            fi
-            rm -rf "$tmp"
-            return 1
-        fi
-        rm -f "$SB_BIN.bak" 2>/dev/null
-        systemctl restart sing-box 2>/dev/null
-        sleep 1
-        if systemctl is-active --quiet sing-box; then
-            echo -e "${GREEN}✅ V2Ray API 编译版更新成功，sing-box 已正常运行!${RESET}"
-        else
-            echo -e "${RED}❌ 编译版更新后 sing-box 没有正常运行，请检查日志。${RESET}"
-            journalctl -u sing-box -n 30 --no-pager
-        fi
-    else
-        echo -e "${RED}❌ 编译版下载失败，请检查网络环境。${RESET}"
     fi
     rm -rf "$tmp"
 }
@@ -435,14 +386,12 @@ while true; do
     echo -e "${GREEN}正在获取版本信息...${RESET}"
     v_stable=$(get_latest_stable)
     v_pre=$(get_latest_prerelease)
-    v_v2rayapi=$(get_latest_v2rayapi)
     v_xhttp_v2rayapi=$(get_latest_xhttp_v2rayapi)
     v_argo=$(get_latest_argo)
     echo -e "1) ${GREEN}更新 sing-box${RESET}  [ ${YELLOW}官方稳定版: ${v_stable:-获取中}${RESET} ]"
     echo -e "2) ${GREEN}更新 sing-box${RESET}  [ ${YELLOW}官方测试版: ${v_pre:-获取中}${RESET} ]"
-    echo -e "3) ${GREEN}更新 sing-box${RESET}  [ ${YELLOW}V2Ray API 编译版: ${v_v2rayapi:-获取中}${RESET} ]"
-    echo -e "4) ${GREEN}更新 sing-box${RESET}  [ ${YELLOW}xhttp-v2rayapi 限速版: ${v_xhttp_v2rayapi:-获取中}${RESET} ]"
-    echo -e "5) ${GREEN}更新 argo   ${RESET}  [ ${YELLOW}最新版本: ${v_argo:-获取中}${RESET} ]"
+    echo -e "3) ${GREEN}更新 sing-box${RESET}  [ ${YELLOW}xhttp-v2rayapi 限速版: ${v_xhttp_v2rayapi:-获取中}${RESET} ]"
+    echo -e "4) ${GREEN}更新 argo   ${RESET}  [ ${YELLOW}最新版本: ${v_argo:-获取中}${RESET} ]"
     echo -e "0) ${RED}退出程序${RESET}"
     echo -e "${YELLOW}-------------------------------------------------${RESET}"
     echo
@@ -450,11 +399,10 @@ while true; do
     case "$choice" in
         1) update_sb "$v_stable" ;;
         2) update_sb "$v_pre" ;;
-        3) update_v2rayapi "$v_v2rayapi" ;;
-        4) update_xhttp_v2rayapi "$v_xhttp_v2rayapi" ;;
-        5) update_argo ;;
+        3) update_xhttp_v2rayapi "$v_xhttp_v2rayapi" ;;
+        4) update_argo ;;
         0) exit 0 ;;
-        *) echo -e "${RED}输入错误，请输入 0-5 之间的数字。${RESET}" ;;
+        *) echo -e "${RED}输入错误，请输入 0-4 之间的数字。${RESET}" ;;
     esac
     echo
     read -p "按回车键继续..."
