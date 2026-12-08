@@ -427,9 +427,9 @@ manage_packages() {
 get_realip() {
     local ip=""
     local v6=""
-    ip=$(curl -4 -sL --connect-timeout 3 --max-time 5 ip.sb 2>/dev/null)
+    ip=$(curl -4 -sL --connect-timeout 3 --max-time 5 https://ip.sb 2>/dev/null)
     if [ -z "$ip" ]; then
-        v6=$(curl -6 -sL --connect-timeout 3 --max-time 5 ip.sb 2>/dev/null)
+        v6=$(curl -6 -sL --connect-timeout 3 --max-time 5 https://ip.sb 2>/dev/null)
         if [ -n "$v6" ]; then
             echo "[$v6]"
             return 0
@@ -437,10 +437,10 @@ get_realip() {
         return 1
     fi
     if curl -4 -sL --connect-timeout 3 --max-time 5 \
-        http://ipinfo.io/org 2>/dev/null |
+        https://ipinfo.io/org 2>/dev/null |
         grep -qE 'Cloudflare|UnReal|AEZA|Andrei'; then
         v6=$(curl -6 -sL --connect-timeout 3 --max-time 5 \
-            ip.sb 2>/dev/null)
+            https://ip.sb 2>/dev/null)
         if [ -n "$v6" ]; then
             echo "[$v6]"
             return 0
@@ -2954,12 +2954,14 @@ issue_cf_dns_cert() {
     if [[ ! -f "$acme_cmd" ]]; then
         skyblue "正在安装 acme.sh..."
         rm -rf "$HOME/.acme.sh"
-        if verified_download "https://get.acme.sh" "/tmp/acme_install.sh" "acme.sh"; then
-            chmod +x /tmp/acme_install.sh
-            bash /tmp/acme_install.sh
+        _acme_tmp=$(mktemp /tmp/acme.XXXXXX) || { red "创建临时文件失败"; return 1; }
+        if verified_download "https://get.acme.sh" "$_acme_tmp" "acme.sh"; then
+            chmod +x "$_acme_tmp"
+            bash "$_acme_tmp"
         else
             red "acme.sh 下载失败或校验未通过"
         fi
+        rm -f "$_acme_tmp"
         if [[ ! -f "$acme_cmd" ]]; then
             red "acme.sh 安装失败！"
             return 1
@@ -5713,7 +5715,7 @@ EOF
             apt install -y curl gnupg2 ca-certificates lsb-release debian-archive-keyring >/dev/null 2>&1
             curl -s https://nginx.org/keys/nginx_signing.key | gpg --dearmor | tee /usr/share/keyrings/nginx-archive-keyring.gpg >/dev/null 2>&1
             CODENAME=$(lsb_release -cs)
-            echo "deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] http://nginx.org/packages/mainline/$OS $CODENAME nginx" > /etc/apt/sources.list.d/nginx.list
+            echo "deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] https://nginx.org/packages/mainline/$OS $CODENAME nginx" > /etc/apt/sources.list.d/nginx.list
             
             apt-get update >/dev/null 2>&1
             
@@ -10393,9 +10395,9 @@ echo
         sleep 1
         continue
     fi
-    local readd_backup="/tmp/sb-readd-${old_username}"
+    local readd_backup
+    readd_backup=$(mktemp -d /tmp/sb-readd.XXXXXX) || { red "创建临时目录失败"; sleep 1; continue; }
     local readd_preset=""
-    rm -rf "$readd_backup"
     mkdir -p "$readd_backup/conf"
     cp -a "$CONF_DIR"/*.json "$readd_backup/conf/" 2>/dev/null
     if [ -d "/etc/sing-box/url/$old_username" ]; then
@@ -16323,8 +16325,8 @@ edit_singbox_files() {
         sleep 1
         continue
     fi
-    local temp_file="/tmp/singbox_new_file_$$"
-    : > "$temp_file"
+    local temp_file
+    temp_file=$(mktemp /tmp/singbox_new_file.XXXXXX) || { green "创建临时文件失败"; sleep 1; continue; }
     clear
     green "================ 新建文件 ================"
     echo
