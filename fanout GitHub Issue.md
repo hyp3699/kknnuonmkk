@@ -1,8 +1,5 @@
 # fanout 代码审查 · GitHub Issue 草稿
 
-> **使用说明**
-> - 下面每个 `---` 分隔的部分是一个独立的 Issue：标题、建议标签、正文，可以直接复制。
-> - **S1–S6 是安全问题，建议先走 GitHub 的私密漏洞报告**（仓库 → Security → Report a vulnerability），或者私下联系作者，等修复后再公开。在公开 Issue 里贴出来，等于告诉所有人怎么利用。
 > - 审查基于 `main` 分支（2026-12-08 拉取），是纯代码阅读，没有编译和运行。行号以当时的代码为准。
 
 ---
@@ -145,33 +142,6 @@
 - RFC 1928 要求中继只接受来自对应客户端的包：只处理来源 IP 等于 TCP 控制连接对端 IP 的包。如果客户端在请求里给出了 DST.ADDR/PORT，还要按它限制来源端口。
 - 给每条关联的会话数设上限，比如 256，超过就丢弃。
 
----
-
-## Issue S5
-
-**标题：** [Security] 二进制更新缺少可靠校验：sing-box 网页更新会以 root 身份运行未经任何校验的下载文件
-
-**标签：** `security`
-
-**正文：**
-
-### 问题
-| 更新路径 | 现状 |
-|---|---|
-| sing-box 网页更新（`update_singbox.go` 的 `applySingboxUpdateInner`） | **没有任何哈希或签名校验**。解包后立刻以 root 运行新二进制（`newBin version`、`newBin check -C <配置目录>`）。所谓的"版本号校验"，看的是这个二进制自己打印出来的版本号，起不到校验作用 |
-| fanout 自我更新（`update.go` 的 `applyUpdate`） | `checksums.txt` 不存在就直接跳过校验；存在时也和安装包来自同一个 release，只能防传输损坏，防不了篡改 |
-| cloudflared 首次安装（`tunnel_quick.go:245-247`） | 直接 curl 下载 `releases/latest`，不校验。而 cloudflared 的更新路径会核对 SHA256，两边不一致 |
-| `sb.sh:3104-3106` | 安装 sing-box 时同样不校验 |
-
-### 影响
-release 仓库或发布账号一旦被盗，用户点一下"更新"，服务器就会被拿下（root 权限）。
-
-### 建议修复
-- 发布时对安装包签名（minisign、cosign 或 GPG），公钥内置在程序里，验签通过后才解包、才执行。
-- 至少做到：没有可信校验和就拒绝安装；验签通过之前不运行下载回来的二进制。
-- cloudflared 首次安装复用更新路径里的 SHA256 校验逻辑。
-
----
 
 ## Issue S6
 
@@ -259,10 +229,6 @@ release 仓库或发布账号一旦被盗，用户点一下"更新"，服务器�
 
    按事故描述的机制，防火墙规则可能加进隧道内部，nginx 可能被拉起在隧道里。
    → 统一走 `cmdRun` / `cmdCombined`；单测里需要的话，替换执行函数本身，而不是绕开防护。
-
-4. **IP 证书每次续期都会强杀 80 端口上的所有进程**（`certs.go` 的 `release80Script`）
-   IP 证书用的是 Let's Encrypt shortlived，大约每 3 天续一次。每次续期前，pre-hook 都会 `systemctl stop` 占用 80 端口的服务，再 `kill -9` 加 `fuser -k -9 80/tcp`。sing-box 如果有入站占着 80，所有用户每几天就会断一次线；不是 systemd 管理的进程被杀掉以后不会被拉起。
-   → 用 webroot 模式或 nginx 模式签发，或者只在 80 端口空闲时才用 standalone，不要强杀。
 
 5. **root 使用固定的 `/tmp` 路径**
    - `/tmp/acme_install.sh`（`certs.go:935-943`、`sb.sh:2514`）：下载后只粗略检查内容里有没有 "acme.sh"，就用 bash 执行。
