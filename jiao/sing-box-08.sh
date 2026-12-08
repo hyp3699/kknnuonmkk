@@ -383,6 +383,9 @@ manage_packages() {
             yellow "正在安装 ${package}..."
             if command_exists apt; then
                 DEBIAN_FRONTEND=noninteractive apt install -y "$package" || { red "安装 ${package} 失败"; return 1; }
+                if [ "$package" = "nginx" ] && [ ! -f /etc/nginx/mime.types ]; then
+                    DEBIAN_FRONTEND=noninteractive apt install -y --reinstall -o Dpkg::Options::=--force-confmiss nginx-common >/dev/null 2>&1 || true
+                fi
             elif command_exists dnf; then
                 dnf install -y "$package" || { red "安装 ${package} 失败"; return 1; }
             elif command_exists yum; then
@@ -1587,6 +1590,14 @@ cf_remove_tunnel_route() {
     local hostname zone_id dns_rc
     [[ -z "$port" ]] && { red "未获取到入站端口，无法删除 Tunnel 路由"; return 1; }
     [[ "$path" != /* ]] && path="/$path"
+    if [[ -z "${CF_TOKEN:-}" && ( -z "${CF_EMAIL:-}" || -z "${CF_KEY:-}" ) && -s /etc/sing-box/token ]]; then
+        CF_TOKEN=$(tr -d '[:space:]' < /etc/sing-box/token)
+        if [[ -n "$CF_TOKEN" ]]; then
+            export CF_TOKEN CF_AUTH_TYPE="token"
+        else
+            unset CF_TOKEN
+        fi
+    fi
     if [[ -z "${CF_TOKEN:-}" && ( -z "${CF_EMAIL:-}" || -z "${CF_KEY:-}" ) ]]; then
         yellow "未配置 Cloudflare 凭据，跳过删除 Tunnel 路由（该入站若用过 Tunnel，请在 Cloudflare 控制台手动删除路由）"
         return 0
@@ -1684,7 +1695,19 @@ cf_remove_tunnel_route() {
             dns_rc=1
             continue
         fi
-        if cf_delete_dns "$zone_id" "$hostname"; then
+        # 只删指向本隧道的 CNAME，已改指别处的记录不动
+        local _recs _rid _rrc=0
+        _recs=$(cf_call GET "/zones/${zone_id}/dns_records?type=CNAME&name=${hostname}" 2>/dev/null |
+            jq -r --arg t "${tunnel_id}.cfargotunnel.com" '.result[]? | select(.type == "CNAME" and ((.content // "") | ascii_downcase) == $t) | .id' 2>/dev/null)
+        if [[ -z "$_recs" ]]; then
+            yellow "${hostname} 未指向本隧道，保留其 DNS 记录"
+            continue
+        fi
+        while read -r _rid; do
+            [[ -z "$_rid" ]] && continue
+            cf_call DELETE "/zones/${zone_id}/dns_records/${_rid}" >/dev/null 2>&1 || _rrc=1
+        done <<< "$_recs"
+        if [[ "$_rrc" -eq 0 ]]; then
             green "${hostname} DNS 解析已删除"
         else
             red "${hostname} DNS 解析删除失败"
@@ -3646,43 +3669,52 @@ install_singbox() {
 
 TAR="sing-box-linux-${ARCH}.tar.gz"
 URL="https://github.com/hyp3699/sssssssssssiiii/releases/download/${latest_tag}/${TAR}"
-if ! { curl -fSL --connect-timeout 15 --max-time 600 -o "${work_dir}/${TAR}" "$URL" && tar -xzf "${work_dir}/${TAR}" -C "${work_dir}"; }; then
-    rm -f "${work_dir}/${TAR}"
+# 先解压到临时目录校验，通过后再停旧进程、备份旧二进制、替换；任一步失败旧二进制不动。
+local _sb_tmp _sb_new _sb_ver _sb_expect _f
+_sb_tmp=$(mktemp -d "${work_dir}/.sbnew.XXXXXX") || { red "创建临时目录失败"; return 1; }
+if ! { curl -fSL --connect-timeout 15 --max-time 600 -o "${_sb_tmp}/${TAR}" "$URL" && tar -xzf "${_sb_tmp}/${TAR}" -C "${_sb_tmp}"; }; then
+    rm -rf "$_sb_tmp"
     red "sing-box 下载或解压失败"
     return 1
 fi
-rm -f "${work_dir}/${TAR}"
-# 新二进制确实解出后、落盘前，先停掉正在跑的旧进程：配置/单元缺失时
-# check_singbox 返回 2 才会走到重装，但旧进程可能仍在跑；不先停，mv
-# 换掉的只是磁盘文件，旧进程继续跑旧二进制，而后
-# main_systemd_services 的 start 对运行中服务是空操作，新旧混跑。
-# 下载失败时上面已 return 1，旧进程不受影响。
-if [ -f "${work_dir}/sing-box-linux-${ARCH}" ]; then
-    _stop_singbox_before_replace || { red "停止旧 sing-box 进程失败，安装中止"; return 1; }
-    mv -f "${work_dir}/sing-box-linux-${ARCH}" "${work_dir}/sing-box" || { red "sing-box 二进制替换失败"; return 1; }
-    chmod +x "${work_dir}/sing-box"
+_sb_new=""
+for _f in "${_sb_tmp}/sing-box" "${_sb_tmp}/sing-box-linux-${ARCH}"; do
+    [ -f "$_f" ] && { _sb_new="$_f"; break; }
+done
+[ -z "$_sb_new" ] && _sb_new=$(find "$_sb_tmp" -type f \( -name sing-box -o -name "sing-box-linux-${ARCH}" \) 2>/dev/null | head -n1)
+if [ -z "$_sb_new" ]; then
+    rm -rf "$_sb_tmp"
+    red "sing-box 二进制下载或解压失败，安装中止"
+    return 1
 fi
-    if [ ! -x "${work_dir}/sing-box" ]; then
-        red "sing-box 二进制下载或解压失败，安装中止"
-        return 1
-    fi
-    # 装后校验：版本必须与本次取到的最新 tag 一致，且必须是带 VLESS 加密
-    # 补丁的仓库编译版（-xhttp-limiter），不能只凭 [ -x ] 和 check -C。
-    # 版本不钉死：tag 由上面从 Releases 取最新非预发布 -xhttp-limiter 得来。
-    local _sb_ver _sb_expect
-    _sb_ver=$("${work_dir}/sing-box" version 2>/dev/null | head -n 1)
-    [ -n "$_sb_ver" ] || { red "sing-box version 无法运行，安装中止"; return 1; }
-    _sb_expect="${latest_tag#v}"
-    _sb_expect="${_sb_expect%%-*}"
-    case "$_sb_ver" in
-        *"$_sb_expect"*) ;;
-        *) red "sing-box 版本不符：期望 ${_sb_expect}（${latest_tag}），实际 ${_sb_ver}，安装中止"; return 1 ;;
-    esac
-    green "sing-box 版本校验通过：${_sb_ver}"
-    if ! _singbox_supports_vless_enc "${work_dir}/sing-box"; then
-        red "该 sing-box 构建不支持 VLESS 加密（decryption 探针未通过），不是仓库的 -xhttp-limiter 编译版，安装中止"
-        return 1
-    fi
+chmod +x "$_sb_new"
+# 版本必须与本次取到的最新 tag 一致，且必须带 VLESS 加密补丁（-xhttp-limiter）。
+_sb_ver=$("$_sb_new" version 2>/dev/null | head -n 1)
+[ -n "$_sb_ver" ] || { rm -rf "$_sb_tmp"; red "sing-box version 无法运行，安装中止"; return 1; }
+_sb_expect="${latest_tag#v}"
+_sb_expect="${_sb_expect%%-*}"
+case "$_sb_ver" in
+    *"$_sb_expect"*) ;;
+    *) rm -rf "$_sb_tmp"; red "sing-box 版本不符：期望 ${_sb_expect}（${latest_tag}），实际 ${_sb_ver}，安装中止"; return 1 ;;
+esac
+if ! _singbox_supports_vless_enc "$_sb_new"; then
+    rm -rf "$_sb_tmp"
+    red "该 sing-box 构建不支持 VLESS 加密（decryption 探针未通过），不是仓库的 -xhttp-limiter 编译版，安装中止"
+    return 1
+fi
+green "sing-box 版本校验通过：${_sb_ver}"
+if [ -f "${work_dir}/sing-box" ]; then
+    cp -pf "${work_dir}/sing-box" "${work_dir}/sing-box.bak" || { rm -rf "$_sb_tmp"; red "备份旧 sing-box 失败，安装中止"; return 1; }
+fi
+_stop_singbox_before_replace || { rm -rf "$_sb_tmp"; red "停止旧 sing-box 进程失败，安装中止"; return 1; }
+if ! mv -f "$_sb_new" "${work_dir}/sing-box"; then
+    [ -f "${work_dir}/sing-box.bak" ] && cp -pf "${work_dir}/sing-box.bak" "${work_dir}/sing-box"
+    rm -rf "$_sb_tmp"
+    red "sing-box 二进制替换失败，已恢复旧版本"
+    return 1
+fi
+rm -rf "$_sb_tmp"
+chmod +x "${work_dir}/sing-box"
 
     chown root:root ${work_dir} && chmod +x ${work_dir}/${server_name}
 
@@ -4405,6 +4437,16 @@ uninstall_singbox() {
    case "${choice}" in
        y|Y)
            yellow "正在卸载 sing-box"
+           local _sb_fw_ports="" _sb_p _sb_ssh _sb_cf
+           _sb_fw_ports=$(
+               { for _sb_cf in "${conf_dir}"/*.json; do
+                     [ -f "$_sb_cf" ] && jq -r '.inbounds[]?.listen_port // empty' "$_sb_cf" 2>/dev/null
+                 done
+                 for _sb_cf in /etc/nginx/conf.d/sing-box.conf "$FANOUT_NGX"; do
+                     [ -f "$_sb_cf" ] && awk '$1=="listen" {x=$2; sub(/;$/,"",x); sub(/^.*:/,"",x); print x}' "$_sb_cf"
+                 done
+               } | grep -E '^[0-9]+$' | sort -n -u | tr '\n' ' ')
+           _sb_ssh=" $(get_ssh_ports) "
            if command_exists rc-service; then
                 if ! rc-service sing-box stop; then
                     if rc-service sing-box status >/dev/null 2>&1; then
@@ -4453,8 +4495,7 @@ uninstall_singbox() {
                    fanout_svc_stop || yellow "停止 fanout 服务时报错，下面确认进程是否已退出"
                    sleep 1
                    if fanout_running; then
-                       red "fanout 面板进程仍在运行，已中止卸载"
-                       return 1
+                       red "警告：fanout 面板进程仍在运行，继续卸载，请稍后手动结束"
                    fi
                fi
                rm -f "$(fanout_unit_file)" "${FANOUT_UNIT_DIR}/${FANOUT_UNIT}.service" "${FANOUT_INITD_DIR}/${FANOUT_UNIT}"
@@ -4494,29 +4535,45 @@ uninstall_singbox() {
                nft delete table ip6 hysteria_nat 2>/dev/null
                save_nft_rules >/dev/null 2>&1 || true
            fi
-           # 清掉 allow_port() 写进 script_input 链的 ScriptManaged 放行规则（P2-6），
-           # 否则卸载后端口仍放行，save_nft_rules 持久化后重启也还在。
-           if command -v nft >/dev/null 2>&1; then
-               local _sb_h
-               for _sb_h in $(nft -a list chain inet filter script_input 2>/dev/null | awk '/comment "ScriptManaged"/ { for (i=1;i<=NF;i++) if ($i=="handle") print $(i+1) }'); do
-                   nft delete rule inet filter script_input handle "$_sb_h" 2>/dev/null || true
-               done
-               for _sb_h in $(nft -a list chain inet filter input 2>/dev/null | awk '/comment "ScriptManaged"/ { for (i=1;i<=NF;i++) if ($i=="handle") print $(i+1) }'); do
-                   nft delete rule inet filter input handle "$_sb_h" 2>/dev/null || true
+           # 只删入站端口/nginx 端口的 ScriptManaged 放行；SSH、80、443 与手动放行的端口不动。
+           if command -v nft >/dev/null 2>&1 && [ -n "${_sb_fw_ports// }" ]; then
+               local _sb_h _sb_ch
+               for _sb_p in $_sb_fw_ports; do
+                   case "$_sb_ssh" in *" $_sb_p "*) continue ;; esac
+                   case "$_sb_p" in 80|443) continue ;; esac
+                   for _sb_ch in script_input input; do
+                       for _sb_h in $(nft -a list chain inet filter "$_sb_ch" 2>/dev/null | awk -v p="$_sb_p" '/comment "ScriptManaged"/ && $0 ~ ("dport " p "[[:space:]]") { for (i=1;i<=NF;i++) if ($i=="handle") print $(i+1) }'); do
+                           nft delete rule inet filter "$_sb_ch" handle "$_sb_h" 2>/dev/null || true
+                       done
+                   done
                done
                save_nft_rules >/dev/null 2>&1 || true
            fi
            rm -f /etc/sysctl.d/99-sing-box-ping.conf
-           rm -f /etc/hosts.bak.*
+           local _sb_hb
+           for _sb_hb in /etc/hosts.bak.*; do
+               [[ "$(basename "$_sb_hb")" =~ ^hosts\.bak\.[0-9]{14}$ ]] && rm -f "$_sb_hb"
+           done
            [ -L /usr/bin/sb ] && rm -f /usr/bin/sb
            [ -L /usr/bin/b ] && rm -f /usr/bin/b
            reading "\n是否卸载 Nginx？${green}(卸载请输入 ${yellow}y${re} ${green}回车将跳过卸载Nginx) (y/n): ${re}" choice
             case "${choice}" in
                 y|Y)
                     stop_nginx
-                    manage_packages uninstall nginx
-                    # 用户明确选了卸载 nginx：nginx 全部清理干净
-                    rm -rf /etc/nginx
+                    if command_exists apt; then
+                        local _ngx_pkgs
+                        _ngx_pkgs=$(dpkg-query -W -f='${Package} ${db:Status-Abbrev}\n' 'nginx*' 'libnginx-mod*' 2>/dev/null | awk '$2 ~ /^(ii|rc|iU|iF)/ {print $1}' | tr '\n' ' ')
+                        if [ -n "${_ngx_pkgs// }" ]; then
+                            # shellcheck disable=SC2086
+                            DEBIAN_FRONTEND=noninteractive apt purge -y $_ngx_pkgs && apt autoremove -y || red "卸载 nginx 失败"
+                        fi
+                    else
+                        manage_packages uninstall nginx
+                    fi
+                    # 只删本脚本生成的文件，证书与其他站点保留
+                    rm -f /etc/nginx/nginx.conf.bak.sb /etc/nginx/conf.d/sing-box*.conf /etc/nginx/conf.d/singbox_* "$FANOUT_NGX"
+                    rm -rf /etc/nginx/conf.d/singbox_users
+                    find /etc/nginx -depth -type d -empty -delete 2>/dev/null || true
                     ;;
                  *)
                     yellow "取消卸载Nginx\n\n"
@@ -4546,6 +4603,78 @@ change_hosts() {
     grep -q '^::1[[:space:]]' /etc/hosts || sed -i '2i ::1         localhost' /etc/hosts
 }
 # 修改sing-box节点uuid
+# 把其他入站里 用户名=$2 且 uuid/password=$3 的凭证改成 $4，并同步其链接文件；check 不过整体回滚
+sync_user_cred_other_inbounds() {
+    local cur="$1" user="$2" old="$3" new="$4" bak rc
+    [ -n "$user" ] && [ -n "$old" ] && [ -n "$new" ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 1
+    bak=$(mktemp -d) || return 1
+    python3 - "$cur" "$user" "$old" "$new" "${CONF_DIR:-${conf_dir}}" "${URL_DIR:-${work_dir}/url}" "$bak" <<'PY'
+import base64, json, os, shutil, sys
+cur, user, old, new, conf_dir, url_dir, bak = sys.argv[1:8]
+changed = []
+for fn in sorted(os.listdir(conf_dir)):
+    if not fn.endswith(".json"):
+        continue
+    path = os.path.join(conf_dir, fn)
+    if os.path.realpath(path) == os.path.realpath(cur):
+        continue
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        continue
+    hit = False
+    for ib in data.get("inbounds") or []:
+        for u in ib.get("users") or []:
+            if not isinstance(u, dict) or (u.get("name") or u.get("username")) != user:
+                continue
+            if u.get("uuid") == old:
+                u["uuid"] = new; hit = True
+            elif u.get("password") == old:
+                u["password"] = new; hit = True
+    if not hit:
+        continue
+    shutil.copy2(path, os.path.join(bak, fn))
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2); f.write("\n")
+    changed.append(fn)
+    uf = os.path.join(url_dir, fn[:-5] + ".txt")
+    if not os.path.isfile(uf):
+        continue
+    shutil.copy2(uf, os.path.join(bak, fn[:-5] + ".txt.url"))
+    out = []
+    with open(uf, encoding="utf-8", errors="ignore") as f:
+        for line in f.read().splitlines():
+            if line.startswith("vmess://"):
+                body, _, frag = line[8:].partition("#")
+                try:
+                    obj = json.loads(base64.b64decode(body + "=" * (-len(body) % 4)).decode())
+                    if obj.get("id") == old:
+                        obj["id"] = new
+                        line = "vmess://" + base64.b64encode(json.dumps(obj, ensure_ascii=False, separators=(", ", ": ")).encode()).decode() + ("#" + frag if frag else "")
+                except Exception:
+                    pass
+            else:
+                line = line.replace(old, new)
+            out.append(line)
+    with open(uf, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + ("\n" if out else ""))
+with open(os.path.join(bak, ".list"), "w") as f:
+    f.write("\n".join(changed))
+PY
+    rc=$?
+    if [ "$rc" -eq 0 ] && [ -s "$bak/.list" ] && [ -x "${work_dir}/sing-box" ] && ! "${work_dir}/sing-box" check -C "${CONF_DIR:-${conf_dir}}" >/dev/null 2>&1; then
+        rc=1
+    fi
+    if [ "$rc" -ne 0 ]; then
+        local _b
+        for _b in "$bak"/*.json; do [ -f "$_b" ] && cp -pf "$_b" "${CONF_DIR:-${conf_dir}}/"; done
+        for _b in "$bak"/*.txt.url; do [ -f "$_b" ] && cp -pf "$_b" "${URL_DIR:-${work_dir}/url}/$(basename "$_b" .url)"; done
+    fi
+    rm -rf "$bak"
+    return "$rc"
+}
 modify_inbound_uuid() {
     local config_file="$1"
     local inbound_type="$3"
@@ -4580,7 +4709,7 @@ modify_inbound_uuid() {
     fi
     auth_type=$(jq -r --arg username "$username" '
         .inbounds[0].users[]? |
-        select(.name == $username) |
+        select((.name // .username) == $username) |
         if (.uuid != null and .uuid != "") then
             "uuid"
         elif (.password != null and .password != "") then
@@ -4596,7 +4725,7 @@ modify_inbound_uuid() {
     fi
     old_value=$(jq -r --arg username "$username" --arg auth_type "$auth_type" '
         .inbounds[0].users[]? |
-        select(.name == $username) |
+        select((.name // .username) == $username) |
         if $auth_type == "uuid" then
             .uuid
         else
@@ -4612,7 +4741,7 @@ modify_inbound_uuid() {
     jq --arg username "$username" --arg uuid "$new_uuid" --arg auth_type "$auth_type" '
         if (.inbounds[0].users? | type) == "array" then
             .inbounds[0].users |= map(
-                if .name == $username then
+                if (.name // .username) == $username then
                     if $auth_type == "uuid" then
                         .uuid = $uuid
                     else
@@ -4637,6 +4766,10 @@ modify_inbound_uuid() {
     local _uuid_file="$URL_DIR/${username}/${username}-uuid"
     if [ -f "$_uuid_file" ]; then
         awk -v uuid="$new_uuid" 'NR==1{print; next} NR==2{print uuid; seen=1; next} {print} END{if(!seen) print uuid}' "$_uuid_file" > "$_uuid_file.tmp" && mv "$_uuid_file.tmp" "$_uuid_file"
+        # 订阅用户的新 UUID 会写进其所有入站链接：其他入站里同名、同凭证的用户一起改
+        if ! sync_user_cred_other_inbounds "$config_file" "$username" "$old_value" "$new_uuid"; then
+            yellow "警告：其他入站同步 UUID 失败，已保留原配置"
+        fi
     fi
     if [ ! -f "$url_file" ]; then
         red "链接文件不存在：$url_file"
@@ -4681,7 +4814,7 @@ modify_inbound_uuid() {
             # socks / naive 的链接里凭证是 username:password 形式，通用循环匹配不到
             if [ "$url_updated" -eq 0 ]; then
                 local _url_user=""
-                _url_user=$(jq -r --arg username "$username" '.inbounds[0].users[]? | select(.name == $username) | .username // empty' "$config_file" 2>/dev/null | head -n 1)
+                _url_user=$(jq -r --arg username "$username" '.inbounds[0].users[]? | select((.name // .username) == $username) | .username // empty' "$config_file" 2>/dev/null | head -n 1)
                 if [ -n "$_url_user" ]; then
                     if grep -Fq "socks://${_url_user}:${old_value}@" "$url_file"; then
                         sed -i "s#socks://${_url_user}:${old_value}@#socks://${_url_user}:${new_uuid}@#g" "$url_file"
@@ -5979,13 +6112,12 @@ for user_dir_name in sorted(os.listdir(url_dir)):
     used_idx = set()
     new_lines = []
     dropped = 0
+    bad_schemes = []
+    qt_gone = 0
     for old in old_lines:
         parsed = split_url(old)
         if parsed is None:
-            # P2-16：无法解析的行不再静默丢弃，计入 dropped 并告警
-            dropped += 1
-            _scheme = old.split("://", 1)[0] if "://" in old else "?"
-            print(f"警告：用户 {user_dir_name} 的订阅有 1 条无法解析的链接（{_scheme}），已跳过")
+            bad_schemes.append(old.split("://", 1)[0] if "://" in old else "?")
             continue
         ex, lo, fz = keys(parsed)
         hit = None
@@ -6008,10 +6140,13 @@ for user_dir_name in sorted(os.listdir(url_dir)):
             # 宁可丢弃告警也不串到别的入站。
             cands = [i for i, e in enumerate(sources)
                      if i not in used_idx and e["fuzzy"] == fz]
+            oport, opath, _of, _os = _disc(parsed)
             if len(cands) == 1:
-                hit = cands[0]
+                d = sources[cands[0]]["disc"]
+                if d[0] == oport or d[1] == opath:
+                    hit = cands[0]
             elif len(cands) > 1:
-                oport, opath, ofrag, osni = _disc(parsed)
+                ofrag, osni = _of, _os
                 best = None
                 best_score = -1
                 tie = False
@@ -6046,10 +6181,8 @@ for user_dir_name in sorted(os.listdir(url_dir)):
                 pending.append(old)
                 continue
             if oq is not None:
-                # P2-13b：QT 入站已删（无 dedicated 标记、无服务单元），旧隧道行
-                # 不再暂存进 qtpending，否则建新隧道后会按备注复活。
-                dropped += 1
-                print(f"警告：用户 {user_dir_name} 的订阅移除了 1 条已删除临时隧道的节点链接")
+                # P2-13b：QT 入站已删，旧隧道行不再暂存，避免按备注复活。
+                qt_gone += 1
                 continue
             dropped += 1
             continue
@@ -6064,6 +6197,10 @@ for user_dir_name in sorted(os.listdir(url_dir)):
                 f.write(ln + "\n")
     elif os.path.isfile(pending_file):
         os.remove(pending_file)
+    if bad_schemes:
+        print(f"警告：用户 {user_dir_name} 的订阅有 {len(bad_schemes)} 条无法解析的链接（{','.join(sorted(set(bad_schemes)))}），已跳过")
+    if qt_gone:
+        print(f"警告：用户 {user_dir_name} 的订阅移除了 {qt_gone} 条已删除临时隧道的节点链接")
     if dropped:
         print(f"警告：用户 {user_dir_name} 的订阅移除了 {dropped} 条已不存在的节点链接")
     sub_file = os.path.join(user_dir, user_dir_name + "-sub")
@@ -6091,7 +6228,7 @@ _sb_is_variant_link() {
             [ -n "$json" ] || return 1
             ps=$(printf '%s' "$json" | jq -r '.ps // empty' 2>/dev/null)
             case "$ps" in
-                *_cdn|*Tunnel-*|*临时隧道*|*QuickTunnel-*) return 0 ;;
+                *_cdn|*Tunnel-*|*临时隧道*) return 0 ;;
             esac
             return 1
             ;;
@@ -6101,7 +6238,7 @@ _sb_is_variant_link() {
         *) return 1 ;;
     esac
     case "$frag" in
-        *_cdn|*Tunnel-*|*QuickTunnel-*|*临时隧道*|*%E4%B8%B4%E6%97%B6%E9%9A%A7%E9%81%93*) return 0 ;;
+        *_cdn|*Tunnel-*|*临时隧道*|*%E4%B8%B4%E6%97%B6%E9%9A%A7%E9%81%93*) return 0 ;;
     esac
     return 1
 }
@@ -6181,6 +6318,40 @@ delete_v2ray_api_user() {
     }
     mv -f "$tmp" "$config"
 }
+# VLESS 加密客户端串：conf/<type>-<n>.enc（单行，mlkem768x25519plus.<mode>.<1rtt|0rtt>.<公钥>），
+# 由开启加密的一方（面板/脚本）写入；入站无 decryption 时一律 none，绝不输出 decryption。
+vless_client_enc() {
+    local config_file="$1" dec enc_file base url_file cand line
+    dec=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
+    [ -z "$dec" ] && { echo none; return 0; }
+    enc_file="${config_file%.json}.enc"
+    _vless_enc_ok() {
+        local v="$1" sec
+        [[ "$v" == mlkem768x25519plus.* ]] || return 1
+        [ "$v" = "$dec" ] && return 1
+        sec=$(printf '%s' "$v" | cut -d. -f3)
+        [[ "$sec" == 1rtt || "$sec" == 0rtt ]]
+    }
+    if [ -s "$enc_file" ]; then
+        cand=$(head -n1 "$enc_file" | tr -d '[:space:]')
+        _vless_enc_ok "$cand" && { echo "$cand"; return 0; }
+    fi
+    base=$(basename "$config_file" .json)
+    url_file="${URL_DIR:-${work_dir}/url}/${base}.txt"
+    if [ -f "$url_file" ]; then
+        while IFS= read -r line; do
+            [[ "$line" == vless://* ]] || continue
+            cand=$(printf '%s' "$line" | sed -n 's/.*[?&]encryption=\([^&#]*\).*/\1/p')
+            if _vless_enc_ok "$cand"; then
+                printf '%s\n' "$cand" > "$enc_file" 2>/dev/null
+                echo "$cand"
+                return 0
+            fi
+        done < "$url_file"
+    fi
+    yellow "警告：$(basename "$config_file") 已开 VLESS 加密但缺少客户端密钥（${base}.enc），链接用 encryption=none" >&2
+    echo none
+}
 enable_ws_cdn() {
     local config_file="$1"
     local engine="$2"
@@ -6188,7 +6359,6 @@ enable_ws_cdn() {
     local inbound_number="$4"
     local uuid=""
     local password=""
-    local decryption=""
     local enc="none"
     local ws_path=""
     local origin_port=""
@@ -6214,9 +6384,7 @@ enable_ws_cdn() {
     password=$(jq -r '.inbounds[0].users[0].password // empty' "$config_file" 2>/dev/null)
     ws_path=$(jq -r '.inbounds[0].transport.path // empty' "$config_file" 2>/dev/null)
     origin_port=$(jq -r '.inbounds[0].listen_port // empty' "$config_file" 2>/dev/null)
-    # VLESS 加密：面板开加密后 decryption 写在入站配置里，链接里的 encryption 必须跟它走；没有就是经典 VLESS，用 none。
-    decryption=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
-    enc="${decryption:-none}"
+    enc=$(vless_client_enc "$config_file")
     case "$inbound_type" in
         vless-ws|vmess-ws|vless-xhttp|xhttp-udp-tls)
             if [ -z "$uuid" ]; then
@@ -6359,7 +6527,7 @@ enable_ws_argo() {
     local inbound_type="$3"
     local inbound_number="$4"
     local uuid password ws_path origin_port domain
-    local decryption="" enc="none"
+    local enc="none"
     local node_remark node_remark_enc
     local argo_url url_file
 	generate_vars
@@ -6367,9 +6535,7 @@ enable_ws_argo() {
     password=$(jq -r '.inbounds[0].users[0].password // empty' "$config_file" 2>/dev/null)
     ws_path=$(jq -r '.inbounds[0].transport.path // empty' "$config_file" 2>/dev/null)
     origin_port=$(jq -r '.inbounds[0].listen_port // empty' "$config_file" 2>/dev/null)
-    # VLESS 加密：面板开加密后 decryption 写在入站配置里，链接里的 encryption 必须跟它走；没有就是经典 VLESS，用 none。
-    decryption=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
-    enc="${decryption:-none}"
+    enc=$(vless_client_enc "$config_file")
     if [ -z "$origin_port" ] || [ "$origin_port" = "null" ]; then
         red "未获取到入站端口！"
         read -rp "按回车返回..." _
@@ -6536,7 +6702,7 @@ PY
 qt_refresh_url() {
     local config_file="$1" inbound_type="$2" inbound_number="$3"
     local domain="" i uuid password ws_path node_remark node_remark_enc qt_url url_file
-    local decryption="" enc="none"
+    local enc="none"
     for i in $(seq 1 40); do
         domain=$(qt_get_domain "$inbound_type" "$inbound_number")
         [ -n "$domain" ] && break
@@ -6549,9 +6715,7 @@ qt_refresh_url() {
     ws_path=$(jq -r '.inbounds[0].transport.path // empty' "$config_file" 2>/dev/null)
     { [ -z "$ws_path" ] || [ "$ws_path" = "null" ]; } && ws_path="/"
     [[ "$ws_path" != /* ]] && ws_path="/$ws_path"
-    # VLESS 加密：面板开加密后 decryption 写在入站配置里，链接里的 encryption 必须跟它走；没有就是经典 VLESS，用 none。
-    decryption=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
-    enc="${decryption:-none}"
+    enc=$(vless_client_enc "$config_file")
     # P1-5：先校验凭证再拼链接。vless-ws/vmess-ws/vless-xhttp/xhttp-udp-tls 的凭证都是
     # users[0].uuid（vmess 同样用 uuid 作 id；password 只属于 trojan/shadowsocks/tuic）；
     # UUID 为空说明配置损坏或字段缺失，直接失败，不生成 vless://@… 坏链接、不写订阅。
@@ -7123,8 +7287,11 @@ modify_inbound_port() {
         sleep 1
         return 1
     fi
-    allow_port "$new_port/tcp" >/dev/null 2>&1
-    allow_port "$new_port/udp" >/dev/null 2>&1
+    # 无 TLS 的 vless/vmess/trojan（CDN/隧道回源）不放行，其余放行
+    if ! jq -e '.inbounds[0] | ((.tls.enabled // false) != true) and (.type == "vless" or .type == "vmess" or .type == "trojan")' "$config_file" >/dev/null 2>&1; then
+        allow_port "$new_port/tcp" >/dev/null 2>&1
+        allow_port "$new_port/udp" >/dev/null 2>&1
+    fi
     if [ -n "$old_port" ] && [ "$old_port" != "443" ]; then
         purge_port_rules "$old_port" >/dev/null 2>&1 || true
         save_nft_rules 2>/dev/null || true
@@ -7793,9 +7960,11 @@ def add_user_to_config(path, tag):
     if not isinstance(users, list):
         raise RuntimeError(f"入站没有 users 数组: {tag}")
     
+    # socks/naive/http 的 users 只认 username/password，不能写 name
+    auth_only = inbound.get("type") in ("socks", "naive", "http")
     existing_user = None
     for u in users:
-        if isinstance(u, dict) and u.get("name") == username:
+        if isinstance(u, dict) and (u.get("name") or u.get("username")) == username:
             existing_user = u
             break
 
@@ -7815,8 +7984,11 @@ def add_user_to_config(path, tag):
         
         if template is not None:
             new_user = copy.deepcopy(template)
-            new_user["name"] = username
-            if "username" in new_user:
+            if auth_only:
+                new_user.pop("name", None)
+            else:
+                new_user["name"] = username
+            if "username" in new_user or auth_only:
                 new_user["username"] = username
             if "uuid" in new_user:
                 new_user["uuid"] = user_uuid
@@ -7835,14 +8007,12 @@ def add_user_to_config(path, tag):
                 new_user["uuid"] = user_uuid
             if inbound.get("type") == "tuic":
                 new_user["password"] = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(24))
-            if inbound.get("type") in ("socks", "naive", "http"):
-                # P2-11：socks/naive/http 用户需要 username/password 凭证。
-                new_user["username"] = username
-                new_user["password"] = user_uuid
+                user_password = new_user["password"]
+            if auth_only:
+                new_user = {"username": username, "password": user_uuid}
             if len(new_user) == 1:
                 # P2-11：无法确定凭证字段时报错不写，不生成没有任何凭证字段的用户。
                 raise RuntimeError(f"无法为入站类型 {inbound.get('type')} 确定凭证字段，拒绝写入空凭证用户")
-                user_password = new_user["password"]
         users.append(new_user)
     # ==============================================================================
 
@@ -8369,9 +8539,7 @@ EOF
 	node_remark="${isp}vless_tcp_reality"
 	node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
 	add_v2ray_api_user "vless-reality-user${inbound_number}"
-    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
-    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
-    enc="${enc:-none}"
+    enc=$(vless_client_enc "$config_file")
     url="vless://${uuid}@${server_ip}:${xtls_reality}?encryption=${enc}&flow=xtls-rprx-vision&security=reality&sni=www.iij.ad.jp&fp=firefox&pbk=${public_key}&sid=${short_id}&type=tcp&headerType=none#${node_remark_enc}"
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
@@ -8571,9 +8739,7 @@ EOF
 	node_remark="${isp}http_reality"
 	node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
 	add_v2ray_api_user "http-reality-user${inbound_number}"
-    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
-    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
-    enc="${enc:-none}"
+    enc=$(vless_client_enc "$config_file")
     url="vless://${uuid}@${server_ip}:${h2_reality}?encryption=${enc}&security=reality&sni=www.iij.ad.jp&fp=firefox&pbk=${public_key}&sid=${short_id}&type=http#${node_remark_enc}"
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
@@ -8639,9 +8805,7 @@ EOF
 	node_remark="${isp}grpc_reality"
 	node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
 	add_v2ray_api_user "grpc-reality-user${inbound_number}"
-    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
-    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
-    enc="${enc:-none}"
+    enc=$(vless_client_enc "$config_file")
     url="vless://${uuid}@${server_ip}:${grpc_reality}?encryption=${enc}&security=reality&sni=www.iij.ad.jp&fp=firefox&pbk=${public_key}&sid=${short_id}&type=grpc&serviceName=grpc#${node_remark_enc}"
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
@@ -8738,13 +8902,11 @@ EOF
       "listen_port": $socks_port,
       "users": [
         {
-		  "name": "socks${inbound_number}",
-          "username": "$username",
+          "username": "socks${inbound_number}",
           "password": "$password"
         },
         {
-          "name": "tttttt",
-          "username": "t$(openssl rand -hex 4)",
+          "username": "tttttt",
           "password": "$(openssl rand -hex 12)"
         }
       ]
@@ -8752,13 +8914,12 @@ EOF
   ]
 }
 EOF
-    # 策略（P1-6）：无 TLS 节点默认不放行端口，只有 socks5 放行；
-    # vless-xhttp / vmess-ws / vless-ws（无 TLS 时）均不调 allow_port。
+    # 无 TLS 节点不放行端口，socks5 例外
     allow_port "$socks_port/tcp" >/dev/null 2>&1
 	node_remark="${isp}socks_port"
 	node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
 	add_v2ray_api_user "socks${inbound_number}"
-    url="socks://${username}:${password}@${server_ip}:${socks_port}#${node_remark_enc}"
+    url="socks://socks${inbound_number}:${password}@${server_ip}:${socks_port}#${node_remark_enc}"
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file
@@ -8818,9 +8979,7 @@ EOF
 	node_remark="${isp}vless_xhttp_reality"
 	node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
 	add_v2ray_api_user "xhttp-reality-user${inbound_number}"
-    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
-    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
-    enc="${enc:-none}"
+    enc=$(vless_client_enc "$config_file")
     url="vless://${uuid}@${server_ip}:${xray_xhttp_reality}?encryption=${enc}&flow=&security=reality&sni=www.iij.ad.jp&fp=firefox&pbk=${public_key}&sid=${short_id}&type=xhttp&path=/sssisuiu-xhttp&mode=auto#${node_remark_enc}"	
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
@@ -8874,15 +9033,13 @@ EOF
     fi
     node_remark="${isp}xhttp"
     node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
-    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
-    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
-    enc="${enc:-none}"
+    enc=$(vless_client_enc "$config_file")
     if [[ "$xhttp_tls" == "true" ]]; then
         url="vless://${uuid}@${server_ip}:${xhttp_port}?encryption=${enc}&security=tls&sni=${domain}&type=xhttp&path=${xhttp_path}#${node_remark_enc}"
     else
         url="vless://${uuid}@${server_ip}:${xhttp_port}?encryption=${enc}&security=none&type=xhttp&path=${xhttp_path}#${node_remark_enc}"
     fi
-    # 策略（P1-6）：本分支不调 allow_port；无 TLS 节点默认不放行端口，只有 socks5 放行。
+    [[ "$xhttp_tls" == "true" ]] && allow_port "$xhttp_port/tcp" >/dev/null 2>&1
     add_v2ray_api_user "vless-xhttp-user${inbound_number}"
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
@@ -8936,9 +9093,7 @@ EOF
 	allow_port "$xhttp_udptls_port/udp" >/dev/null 2>&1
     node_remark="${isp}xhttp-udptsl"
     node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
-    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
-    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
-    enc="${enc:-none}"
+    enc=$(vless_client_enc "$config_file")
     url="vless://${uuid}@${server_ip}:${xhttp_udptls_port}?encryption=${enc}&security=tls&sni=${domain}&type=xhttp&alpn=h3&path=${xhttp_path}#${node_remark_enc}"
     add_v2ray_api_user "vless-xhttp-udptls-user${inbound_number}"
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
@@ -8986,9 +9141,7 @@ EOF
 	node_remark="${isp}vless_tcp_tls"
 	node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
 	add_v2ray_api_user "vless-tcp-tls-user${inbound_number}"
-    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
-    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
-    enc="${enc:-none}"
+    enc=$(vless_client_enc "$config_file")
     url="vless://${uuid}@${domain:-$server_ip}:${vless_tcp_tls}?encryption=${enc}&security=tls&sni=${domain:-$server_ip}&type=tcp#${node_remark_enc}"
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
@@ -9019,13 +9172,11 @@ EOF
       "listen_port": $naive_port,
       "users": [
         {
-		  "name": "naive-user${inbound_number}",
-          "username": "$uuid",
+          "username": "naive-user${inbound_number}",
           "password": "$uuid"
         },
 		{
-          "name": "tttttt",
-          "username": "$uuid99",
+          "username": "tttttt",
           "password": "$uuid99"
         }
       ],
@@ -9045,8 +9196,8 @@ EOF
     node_remark_h3="${isp}naive_h3"
     node_remark_h3_enc=$(printf '%s' "$node_remark_h3" | jq -sRr @uri)
     naive_server="${domain:-$server_ip}"
-    NAIVE_H2_URL="naive+https://${uuid}:${uuid}@${naive_server}:${naive_port}?security=tls&sni=${naive_server}&insecure=0#${node_remark_h2_enc}"
-    NAIVE_H3_URL="naive+quic://${uuid}:${uuid}@${naive_server}:${naive_port}?congestion_control=bbr&security=tls&sni=${naive_server}&insecure=0#${node_remark_h3_enc}"
+    NAIVE_H2_URL="naive+https://naive-user${inbound_number}:${uuid}@${naive_server}:${naive_port}?security=tls&sni=${naive_server}&insecure=0#${node_remark_h2_enc}"
+    NAIVE_H3_URL="naive+quic://naive-user${inbound_number}:${uuid}@${naive_server}:${naive_port}?congestion_control=bbr&security=tls&sni=${naive_server}&insecure=0#${node_remark_h3_enc}"
 	add_v2ray_api_user "naive-user${inbound_number}"
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     {
@@ -9113,7 +9264,7 @@ EOF
         VMESS="{ \"v\": \"2\", \"ps\": \"${vmess_remark}\", \"add\": \"${server_ip}\", \"port\": \"${vmess_ws_port}\", \"id\": \"${uuid}\", \"aid\": \"0\", \"encryption\": \"auto\", \"net\": \"ws\", \"type\": \"auto\", \"path\": \"${vmess_path}\" }"
     fi
     url="vmess://$(echo -n "$VMESS" | base64 -w0)"
-    # 策略（P1-6）：本分支不调 allow_port；无 TLS 节点默认不放行端口，只有 socks5 放行。
+    [[ "$vmess_tls" == "true" ]] && allow_port "$vmess_ws_port/tcp" >/dev/null 2>&1
     add_v2ray_api_user "vmess-ws-user${inbound_number}"
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file" 
@@ -9169,15 +9320,13 @@ EOF
     fi
     vless_remark="${isp}vless_ws"
     vless_remark_enc=$(printf '%s' "$vless_remark" | jq -sRr @uri)
-    # 直连链接同样跟入站 decryption 走（面板开加密后配置里有 decryption；新建入站没有，用 none）。
-    enc=$(jq -r '.inbounds[0].decryption // empty' "$config_file" 2>/dev/null)
-    enc="${enc:-none}"
+    enc=$(vless_client_enc "$config_file")
     if [[ "$vless_tls" == "true" ]]; then
     url="vless://${uuid}@${server_ip}:${vless_ws_port}?ed=2048&eh=Sec-WebSocket-Protocol&encryption=${enc}&security=tls&sni=${domain}&type=ws&path=${vless_path}?ed=2048#${vless_remark_enc}"
     else
     url="vless://${uuid}@${server_ip}:${vless_ws_port}?ed=2048&eh=Sec-WebSocket-Protocol&encryption=${enc}&security=none&type=ws&path=${vless_path}?ed=2048#${vless_remark_enc}"
     fi
-    # 策略（P1-6）：本分支不调 allow_port；无 TLS 节点默认不放行端口，只有 socks5 放行。
+    [[ "$vless_tls" == "true" ]] && allow_port "$vless_ws_port/tcp" >/dev/null 2>&1
     add_v2ray_api_user "vless-ws-user${inbound_number}"
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
@@ -9446,7 +9595,7 @@ show_limit() {
         return
     fi
     _limit_row "流量限制：$(format_bytes "$limit_bytes")" "流量周期：$period_cn"
-    if [ -d "/etc/sing-box/user_manager/disabled_users/$username" ] && ! jq -e --arg u "$username" '[.inbounds[]?.users[]?.name] | index($u)' "${conf_dir}"/*.json >/dev/null 2>&1; then
+    if [ -d "/etc/sing-box/user_manager/disabled_users/$username" ] && ! jq -e --arg u "$username" '[.inbounds[]?.users[]? | (.name // .username)] | index($u)' "${conf_dir}"/*.json >/dev/null 2>&1; then
         _limit_row "已用流量：$(format_bytes "$used")" "$(red "流量状态：已停用")"
     else
         _limit_row "已用流量：$(format_bytes "$used")" "$(green "流量状态：正常")"
@@ -9811,7 +9960,7 @@ manage_single_inbound() {
     local traffic_user=""
     IFS='|' read -r config_file inbound_type inbound_number <<< "$selected"
     # 以配置文件里第一个用户的 name 为准（不同协议的命名不统一，比如 socks1、naive-user1）
-    traffic_user=$(jq -r '[.inbounds[0].users[]? | .name // empty | select(. != "tttttt")][0] // empty' "$config_file" 2>/dev/null)
+    traffic_user=$(jq -r '[.inbounds[0].users[]? | (.name // .username) // empty | select(. != "tttttt")][0] // empty' "$config_file" 2>/dev/null)
     if [ -z "$traffic_user" ]; then
         # 用户到量被移出时从停用备份里找回名字，菜单仍能解除限制
         local _bk
@@ -10000,7 +10149,7 @@ try:
         if not isinstance(inbound, dict):
             continue
         for user in inbound.get("users", []):
-            if isinstance(user, dict) and user.get("name") == username:
+            if isinstance(user, dict) and (user.get("name") or user.get("username")) == username:
                 print(inbound.get("tag", ""))
                 raise SystemExit
 except Exception:
@@ -10163,7 +10312,7 @@ for fn in sorted(conf_dir.glob("*.json")):
         if not isinstance(inbound, dict):
             continue
         for user in inbound.get("users", []):
-            if isinstance(user, dict) and user.get("name") == username:
+            if isinstance(user, dict) and (user.get("name") or user.get("username")) == username:
                 print(f"{fn}|{inbound.get('type', '')}|{inbound.get('tag', '')}")
                 break
 PY
@@ -10425,13 +10574,24 @@ delete_inbound() {
     # P1-10：清理入站内全部用户的流量/限速/v2ray 数据，不只首用户。
     local _inbound_users=""
     if command -v jq >/dev/null 2>&1; then
-        _inbound_users=$(jq -r '.inbounds[]?.users[]? | select(type == "object") | .name // empty' "$config_file" 2>/dev/null | sort -u | tr '\n' ' ')
+        _inbound_users=$(jq -r '.inbounds[]?.users[]? | select(type == "object") | (.name // .username) // empty' "$config_file" 2>/dev/null | sort -u | tr '\n' ' ')
     fi
     if [ -z "${_inbound_users// }" ] && [ -n "$v2ray_api_user" ]; then
         _inbound_users="$v2ray_api_user"
     fi
-    local _u
+    local _u _of _shared
     for _u in $_inbound_users; do
+        [ "$_u" = "tttttt" ] && continue
+        _shared=0
+        for _of in "$(dirname "$config_file")"/*.json; do
+            [ -f "$_of" ] || continue
+            [ "$_of" -ef "$config_file" ] && continue
+            if jq -e --arg u "$_u" 'any(.inbounds[]?.users[]?; type == "object" and ((.name // .username) == $u))' "$_of" >/dev/null 2>&1; then
+                _shared=1
+                break
+            fi
+        done
+        [ "$_shared" -eq 1 ] && continue
         reset_v2ray_api_user_stats "$_u"
         if ! delete_v2ray_api_user "$_u"; then
             red "警告：${_u} 的 v2ray 统计名单清理失败"
@@ -10441,7 +10601,7 @@ delete_inbound() {
         fi
     done
 	rm -f "$config_file"
-    rm -f "$(dirname "$config_file")/${inbound_type}-${inbound_number}.cdn"
+    rm -f "$(dirname "$config_file")/${inbound_type}-${inbound_number}.cdn" "${config_file%.json}.enc"
     rm -f "$url_file"
     update_sub_file
     refresh_user_subscriptions
@@ -10563,7 +10723,7 @@ for fn in sorted(conf_dir.glob("*.json")):
             continue
         new_users = []
         for user in users:
-            if isinstance(user, dict) and user.get("name") == username:
+            if isinstance(user, dict) and (user.get("name") or user.get("username")) == username:
                 removed_here += 1
                 changed = True
             else:
@@ -10721,24 +10881,11 @@ update_script() {
         rm -f "$new_file"
         return 1
     fi
-    # 版本比较：内容相同视为已是最新，不重复 exec；新版头注日期
-    # 更旧视为降级，拒绝更新（日期字段缺失/无法解析时不拦截）。
+    # 内容相同视为已是最新，不重复 exec
     if [ -f "$local_file" ] && cmp -s "$new_file" "$local_file"; then
         green "\n脚本已是最新版本，无需更新"
         rm -f "$new_file"
         return 0
-    fi
-    local _old_date _new_date _old_num _new_num
-    _old_date=$(grep -m1 '^# 最后更新时间:' "$local_file" 2>/dev/null | sed 's/^# 最后更新时间: *//')
-    _new_date=$(grep -m1 '^# 最后更新时间:' "$new_file" 2>/dev/null | sed 's/^# 最后更新时间: *//')
-    if [ -n "$_old_date" ] && [ -n "$_new_date" ] && [ "$_old_date" != "$_new_date" ]; then
-        _old_num=$(printf '%s' "$_old_date" | awk -F. '{printf "%04d%02d%02d", $1, $2, $3}')
-        _new_num=$(printf '%s' "$_new_date" | awk -F. '{printf "%04d%02d%02d", $1, $2, $3}')
-        if [ "$_new_num" -lt "$_old_num" ] 2>/dev/null; then
-            red "\n更新失败：新版日期（${_new_date}）比当前版（${_old_date}）更旧，拒绝降级（旧版本已保留）"
-            rm -f "$new_file"
-            return 1
-        fi
     fi
     if ! mv -f "$new_file" "$local_file"; then
         red "\n更新失败：新版落盘失败（旧版本已保留）"
@@ -16783,24 +16930,67 @@ ensure_service_guards() {
         systemctl enable --now singbox-traffic >/dev/null 2>&1 || true
     fi
     ensure_placeholder_users
+    scrub_vless_dec_links
+    return 0
+}
+# 链接里若出现入站 decryption（服务端私钥），换成客户端串或 none，并刷新订阅
+scrub_vless_dec_links() {
+    command -v jq >/dev/null 2>&1 || return 0
+    local f dec uf enc changed=0
+    for f in "${conf_dir}"/*.json; do
+        [ -f "$f" ] || continue
+        dec=$(jq -r '.inbounds[0].decryption // empty' "$f" 2>/dev/null)
+        [ -n "$dec" ] || continue
+        uf="${URL_DIR:-${work_dir}/url}/$(basename "$f" .json).txt"
+        [ -f "$uf" ] && grep -Fq "encryption=${dec}" "$uf" || continue
+        enc=$(vless_client_enc "$f" 2>/dev/null)
+        DEC="encryption=${dec}" ENC="encryption=${enc}" python3 -c 'import os,sys
+p=sys.argv[1]; s=open(p,encoding="utf-8").read()
+open(p,"w",encoding="utf-8").write(s.replace(os.environ["DEC"],os.environ["ENC"]))' "$uf" && changed=1
+    done
+    if [ "$changed" = 1 ]; then
+        update_sub_file >/dev/null 2>&1
+        refresh_user_subscriptions >/dev/null 2>&1
+    fi
     return 0
 }
 # 每个入站都放一个占位用户 tttttt：真实用户到量被停用后入站不会变成空用户，
 # 取消限制时才能原样恢复。老入站缺的在这里补上，校验不过就还原。
 ensure_placeholder_users() {
     [ -x "${work_dir}/sing-box" ] && command -v jq >/dev/null 2>&1 || return 0
-    local f t changed=0
+    local f t changed=0 _au
+    # socks/naive/http 的 users 不认 name 字段：去掉 name，占位用户改为 username=tttttt，统计按 username
     for f in "${conf_dir}"/*.json; do
         [ -f "$f" ] || continue
-        jq -e '(.inbounds // [])[] | select((.users|type)=="array" and (.users|length)>0 and .type!="shadowsocks" and ([.users[].name]|index("tttttt")|not))' "$f" >/dev/null 2>&1 || continue
+        jq -e 'any((.inbounds // [])[]; (.type == "socks" or .type == "naive" or .type == "http") and any((.users // [])[]; type == "object" and has("name")))' "$f" >/dev/null 2>&1 || continue
+        t="$(mktemp)"
+        if jq '.inbounds |= map(if (.type == "socks" or .type == "naive" or .type == "http") and ((.users|type) == "array")
+              then .users |= map(if type == "object" and has("name") then (if .name == "tttttt" then .username = "tttttt" else . end) | del(.name) else . end)
+              else . end)' "$f" > "$t"; then
+            cp -p "$f" "${f}.phbak"
+            cat "$t" > "$f"
+            if "${work_dir}/sing-box" check -C "${conf_dir}" >/dev/null 2>&1; then
+                changed=1; rm -f "${f}.phbak"
+                for _au in $(jq -r '.inbounds[]? | select(.type == "socks" or .type == "naive" or .type == "http") | .users[]? | .username // empty' "$f" 2>/dev/null); do
+                    [ "$_au" = "tttttt" ] || add_v2ray_api_user "$_au"
+                done
+            else
+                mv -f "${f}.phbak" "$f"
+            fi
+        fi
+        rm -f "$t"
+    done
+    for f in "${conf_dir}"/*.json; do
+        [ -f "$f" ] || continue
+        jq -e '(.inbounds // [])[] | select((.users|type)=="array" and (.users|length)>0 and .type!="shadowsocks" and ([.users[] | (.name // .username)]|index("tttttt")|not))' "$f" >/dev/null 2>&1 || continue
         t="$(mktemp)"
         if jq --arg u "$(cat /proc/sys/kernel/random/uuid)" --arg p "$(openssl rand -hex 12)" --arg n "t$(openssl rand -hex 4)" '
-            .inbounds |= map(if (.users|type)=="array" and (.users|length)>0 and .type!="shadowsocks" and ([.users[].name]|index("tttttt")|not)
-              then .users += [ .users[0] | with_entries(
+            .inbounds |= map(if (.users|type)=="array" and (.users|length)>0 and .type!="shadowsocks" and ([.users[] | (.name // .username)]|index("tttttt")|not)
+              then .users += [ .users[0] | has("name") as $hn | with_entries(
                   if .key=="name" then .value="tttttt"
                   elif .key=="uuid" then .value=$u
                   elif .key=="password" then .value=$p
-                  elif .key=="username" then .value=$n
+                  elif .key=="username" then .value=(if $hn then $n else "tttttt" end)
                   else . end) ]
               else . end)' "$f" > "$t"; then
             cp -p "$f" "${f}.phbak"

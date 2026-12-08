@@ -411,7 +411,7 @@ def find_user(tag, username):
             if inbound.get("tag") != tag:
                 continue
             for user in inbound.get("users", []):
-                if user.get("name") == username:
+                if (user.get("name") or user.get("username")) == username:
                     return fn, user
     return None, None
 def find_duplicate_usernames():
@@ -437,7 +437,7 @@ def find_duplicate_usernames():
             for user in users:
                 if not isinstance(user, dict):
                     continue
-                name = user.get("name")
+                name = user.get("name") or user.get("username")
                 if isinstance(name, str) and name:
                     counts[name] = counts.get(name, 0) + 1
     return sorted(name for name, count in counts.items() if count > 1)
@@ -565,7 +565,7 @@ def disable_user(username, do_reload=True):
                     users = inbound.setdefault("users", [])
                     if not isinstance(users, list):
                         continue
-                    if not any(isinstance(u, dict) and u.get("name") == username for u in users):
+                    if not any(isinstance(u, dict) and (u.get("name") or u.get("username")) == username for u in users):
                         users.append(saved_user)
                 atomic_write_json(fn, current_cfg, 0o600)
             except Exception as e:
@@ -586,7 +586,7 @@ def disable_user(username, do_reload=True):
                 new_users = []
                 removed_users = []
                 for u in users:
-                    if isinstance(u, dict) and u.get("name") == username:
+                    if isinstance(u, dict) and (u.get("name") or u.get("username")) == username:
                         removed_users.append({
                             "inbound_index": inbound_index,
                             "user": u
@@ -696,7 +696,7 @@ def restore_user(username, do_reload=True):
                 users = inbound.setdefault("users", [])
                 if not isinstance(users, list):
                     continue
-                if any(isinstance(u, dict) and u.get("name") == username for u in users):
+                if any(isinstance(u, dict) and (u.get("name") or u.get("username")) == username for u in users):
                     restored_any = True
                     continue
                 users.append(saved_user)
@@ -921,7 +921,7 @@ def _user_present(username):
             if not isinstance(inbound, dict):
                 continue
             for u in inbound.get("users", []) or []:
-                if isinstance(u, dict) and u.get("name") == username:
+                if isinstance(u, dict) and (u.get("name") or u.get("username")) == username:
                     return True
     return False
 def _drop_disabled_backup(username):
@@ -2085,7 +2085,7 @@ for fn in conf_dir.glob("*.json"):
         if not isinstance(inbound, dict):
             continue
         for u in inbound.get("users", []):
-            if isinstance(u, dict) and u.get("name") == user:
+            if isinstance(u, dict) and (u.get("name") or u.get("username")) == user:
                 found = True
                 break
         if found:
