@@ -372,6 +372,7 @@ manage_packages() {
         case "$package" in
             psmisc) bin="fuser" ;;
             cron) bin="crontab" ;;
+            iproute2|iproute) bin="ip" ;;
             *) bin="$package" ;;
         esac
         if [ "$action" == "install" ]; then
@@ -5228,8 +5229,10 @@ optimize_dns() {
     local google_ipv6="2001:4860:4860::8888"
 
     local ipv6_available=0
-    if [[ $(ip -6 addr | grep -c "inet6") -gt 0 ]]; then
-        ipv6_available=1
+    if command -v ip >/dev/null 2>&1; then
+        ip -6 addr show scope global 2>/dev/null | grep -q inet6 && ipv6_available=1
+    elif [ -r /proc/net/if_inet6 ]; then
+        awk '$4=="00"{f=1} END{exit !f}' /proc/net/if_inet6 && ipv6_available=1
     fi
 
     # systemd-resolved 的 stub 文件是符号链接，直接覆盖会丢掉本地解析；
@@ -16834,6 +16837,13 @@ while true; do
                     red "sing-box 启动失败，未执行重装；请检查配置后重试\n"
                 fi
             else
+                if ! command -v ip >/dev/null 2>&1; then
+                    if command -v apt >/dev/null 2>&1 || command -v apk >/dev/null 2>&1; then
+                        manage_packages install iproute2
+                    else
+                        manage_packages install iproute
+                    fi
+                fi
 			    optimize_dns
                 manage_packages install nginx jq tar openssl lsof coreutils
                 _install_failed=0
