@@ -363,59 +363,132 @@ async function getMeta(opts) {
   return out;
 }
 
-// 从服务端把 [start, end] 这段明文的帧一个个解出来，按需产出（pull 一次解一帧，天然背压）。
-//
-// 一次 POST 只拿服务端单次上限（cap，默认 2MB）那么多：要的比 cap 多（例如没有 Range 的
-// 整文件 200 请求）就按 cap 一段一段接着要，每一段都是独立的 POST + 独立 nonce，
-// 每段内部从帧首开始解、自己裁掉起点前的字节。
-// 为什么不干脆要一个大段：服务端在 cap 处截断，SW 会把“按上限截断”当成“帧流提前结束”报错，
-// 视频就一直播不出来——这正是旧版 auto 模式卡在 🔒 加密传输的原因之一。
-async function* framePlaintext(ctx) {
-  // keys 放在一个可变盒子里：某一段发现服务端换了密钥（重启）时会就地刷新，后面的段跟着用新的。
-  const state = { keys: await getKeys(ctx) };
-  let cur = ctx.start;
-  while (cur <= ctx.end) {
-    const F = (state.keys && state.keys.frame) || DEFAULT_FRAME;
-    const CAP = (state.keys && state.keys.cap) || DEFAULT_CAP;
-    // 第一段 2MB（起播快），后面用服务端上限（默认 8MB，大段摊薄每次请求的冷启动开销）
-    let segEnd = Math.min(ctx.end, cur + (cur === ctx.start ? Math.min(FIRST_SEG, CAP) : CAP) - 1);
-    // 段尾尽量落在帧边界上：下一段正好从帧首开始，不会把同一帧重复下一遍
-    if (segEnd < ctx.end) {
-      const aligned = Math.floor((segEnd + 1) / F) * F - 1;
-      if (aligned >= cur) segEnd = aligned;
-    }
-    const want = segEnd - cur + 1;
-    let produced = 0;
+// ---------- 2.5.31：段预取 + 内存帧缓存 ----------
+// 以前一段（2MB）下完才去要下一段，中间没有任何预取，吞吐略低于码率缓冲就永远攒不起来。
+// 现在：同时保持 PREFETCH 段在下载（当前段 + 下一段），下一段在后台下好，轮到它直接解出来给 <video>。
+// 解好的整帧（512KB 明文）放进 SW 内存 LRU（FRAME_CACHE_MAX），回看、重开同一个视频直接用，不再找 Telegram 要。
+// 只放内存：不用 Cache Storage——那会把解密后的明文写到磁盘上，和加密流的初衷相反。
+// SW 被系统回收 / 退出登录时缓存一起没了。
+const PREFETCH = 2;                         // 同时在下载的段数（每段服务端仍 ≤ cap）
+const FRAME_CACHE_MAX = 128 * 1024 * 1024;  // 内存帧缓存上限
+const frameCache = new Map();               // "c:m:u:q:帧号" -> Uint8Array（整帧明文），Map 顺序即 LRU 顺序
+let frameCacheBytes = 0;
+
+function fcKey(ctx, idx) {
+  return ctx.channel + ':' + ctx.msg + ':' + (ctx.username || '') + ':' + (ctx.q || '') + ':' + idx;
+}
+function fcGet(k) {
+  const v = frameCache.get(k);
+  if (!v) return null;
+  frameCache.delete(k); frameCache.set(k, v);   // 挪到最新
+  return v;
+}
+function fcPut(k, v) {
+  if (frameCache.has(k)) return;
+  frameCache.set(k, v);
+  frameCacheBytes += v.length;
+  while (frameCacheBytes > FRAME_CACHE_MAX && frameCache.size) {
+    const first = frameCache.entries().next().value;
+    frameCache.delete(first[0]);
+    frameCacheBytes -= first[1].length;
+  }
+}
+function fcClear() { frameCache.clear(); frameCacheBytes = 0; }
+
+// 在后台下载一段（帧号 fs..fe，整帧对齐），解出一帧就放进 seg.frames 并叫醒等着的消费者。
+// 每段用自己的 ctx 副本：两段同时在下时 lastBase（auto 拉黑用）不会互相覆盖。
+// 中途断了原位补一次（规则同以前：abort/auth/nf 不补；只有 auto 才拉黑断掉的域名）。
+function startSegment(ctx, state, fs, fe, F, fileEnd) {
+  const seg = { fs: fs, fe: fe, frames: [], done: false, err: null, waiters: [] };
+  const wake = function () { const w = seg.waiters; seg.waiters = []; for (const f of w) f(); };
+  const sctx = Object.assign({}, ctx);
+  (async function () {
     let retried = false;
     for (;;) {
+      const s = (fs + seg.frames.length) * F;
+      const e = Math.min(fe * F + F - 1, fileEnd);
+      if (s > e) break;
       try {
-        for await (const chunk of segmentPlaintext(ctx, state, cur + produced, segEnd)) {
-          produced += chunk.length;
-          yield chunk;
+        for await (const chunk of segmentPlaintext(sctx, state, s, e)) {
+          const idx = fs + seg.frames.length;
+          seg.frames.push(chunk);
+          // 只缓存完整的帧（或文件真正的最后一帧），半帧不进缓存
+          if (chunk.length === F || (ctx.total > 0 && idx * F + chunk.length === ctx.total)) fcPut(fcKey(ctx, idx), chunk);
+          wake();
         }
-        if (!(produced >= want)) throw new Error('加密帧流提前结束');
         break;
-      } catch (e) {
-        // 这一段没取完（中途断流、502/524、帧流提前结束……）：原位补一次，而不是直接报给页面。
-        // 老版本一断就 notifyPage → 角标从“🔒 加密传输”闪成“⚠ 加密失败”，其实下一帧就能接上。
-        // 只重试一次，而且：
-        //   · abort（拖进度、关播放器）不重试，直接抛；
-        //   · auth / nf（没登录、视频不存在）重试也一样，不白跑；
-        //   · 只有 auto 才拉黑断掉的域名、换下一个；off / n:<id> / c:<id> 原位重试同一个 base，
-        //     绝不退回主域名或别的 CDN。
-        if (e && e.code === 'abort') throw e;
-        if (ctx.signal && ctx.signal.aborted) throw abortError();
-        if (retried) throw e;
-        if (e && (e.code === 'auth' || e.code === 'nf')) throw e;
+      } catch (err) {
+        let stop = false;
+        if (err && err.code === 'abort') stop = true;
+        else if (ctx.signal && ctx.signal.aborted) { err = abortError(); stop = true; }
+        else if (retried || (err && (err.code === 'auth' || err.code === 'nf'))) stop = true;
+        if (stop) { seg.err = err; break; }
         retried = true;
         const st = cdnState;
-        if (st && st.pxs === 'auto' && cdnList(st).length > 1) {
-          const bad = ctx.lastBase || '';
-          cdnBad.set(bad, nowMs() + CDN_COOLDOWN);
-        }
+        if (st && st.pxs === 'auto' && cdnList(st).length > 1) cdnBad.set(sctx.lastBase || '', nowMs() + CDN_COOLDOWN);
       }
     }
-    cur = segEnd + 1;
+  })().catch(function (e) { if (!seg.err) seg.err = e; }).then(function () { seg.done = true; wake(); });
+  return seg;
+}
+
+// 从服务端把 [start, end] 这段明文按帧产出给 <video>（pull 一次给一帧，天然背压）。
+// 先看内存帧缓存；没缓存的连续帧切成段：每次响应第一段 2MB（起播/拖动后出画面快），
+// 后面每段用服务端上限 cap（默认 8MB）。同时保持 PREFETCH 段在下载。
+async function* framePlaintext(ctx) {
+  const state = { keys: await getKeys(ctx) };
+  const F = (state.keys && state.keys.frame) || DEFAULT_FRAME;
+  const CAP = Math.max(F, (state.keys && state.keys.cap) || DEFAULT_CAP);
+  const fileEnd = ctx.total > 0 ? ctx.total - 1 : ctx.end;
+  const f0 = Math.floor(ctx.start / F), f1 = Math.floor(ctx.end / F);
+  // 先排好计划：缓存命中的帧直接拿引用（之后被挤出 LRU 也不影响这次），没命中的按段切
+  const plan = [];
+  for (let f = f0; f <= f1; ) {
+    const hit = fcGet(fcKey(ctx, f));
+    if (hit) { plan.push({ idx: f, data: hit }); f++; continue; }
+    const size = f === f0 ? Math.min(FIRST_SEG, CAP) : CAP;
+    const maxN = Math.max(1, Math.floor(size / F));
+    let fe = f;
+    while (fe + 1 <= f1 && fe + 1 - f < maxN && !frameCache.has(fcKey(ctx, fe + 1))) fe++;
+    plan.push({ seg: true, fs: f, fe: fe, task: null });
+    f = fe + 1;
+  }
+  const segs = plan.filter(function (it) { return it.seg; });
+  let started = 0;
+  const startUpTo = function (n) {
+    while (started < Math.min(n, segs.length)) {
+      const it = segs[started++];
+      it.task = startSegment(ctx, state, it.fs, it.fe, F, fileEnd);
+    }
+  };
+  // 只裁出这次请求要的那部分
+  const trim = function (data, idx) {
+    const pos = idx * F;
+    const a = Math.max(0, ctx.start - pos);
+    const b = Math.min(data.length, ctx.end - pos + 1);
+    return a === 0 && b === data.length ? data : data.subarray(a, b);
+  };
+  let segPos = 0;
+  startUpTo(1);   // 先只开第一段：起播时别让预取和第一段抢带宽
+  for (const it of plan) {
+    if (!it.seg) { yield trim(it.data, it.idx); continue; }
+    const t = it.task;
+    let k = 0;
+    for (;;) {
+      if (k < t.frames.length) {
+        const out = trim(t.frames[k], it.fs + k);
+        k++;
+        startUpTo(segPos + PREFETCH);   // 第一帧到了再开下一段预取
+        yield out;
+        continue;
+      }
+      if (t.done) { if (t.err) throw t.err; break; }
+      await new Promise(function (r) { t.waiters.push(r); });
+    }
+    if (k < it.fe - it.fs + 1) throw new Error('加密帧流提前结束');
+    it.task = null;   // 放掉这段的引用（帧还在 LRU 里）
+    segPos++;
+    startUpTo(segPos + PREFETCH);
   }
 }
 
@@ -584,7 +657,7 @@ async function buildMediaResponse(opts) {
   }
   const ctx = {
     base: base, fetchImpl: doFetch, channel: o.channel, msg: o.msg, username: o.username, q: o.q,
-    start: rg.start, end: rg.end, signal: null
+    total: total, start: rg.start, end: rg.end, signal: null
   };
   // 真实浏览器会主动取消这条流（Chrome 读完 moov 就取消、拖进度条、关掉播放器），
   // 取消时得把还没下完的那个 POST /api/blob 一起 abort：否则旧请求会一直占着服务端的
@@ -636,6 +709,7 @@ function resetCaches() {
   keyCache = null;
   keyPending = null;
   metaCache.clear();
+  fcClear();   // 退出登录：解密后的明文帧一起清掉
 }
 
 // 页面发来的消息：退出网页登录（清缓存）、以及哈哈 🌐 里选的 CDN 走法（tg_cdn）。
@@ -759,6 +833,9 @@ if (typeof module !== 'undefined' && module.exports) {
     buildMediaResponse: buildMediaResponse,
     framePlaintext: framePlaintext,
     segmentPlaintext: segmentPlaintext,
+    startSegment: startSegment,
+    fcClear: fcClear,
+    getFrameCacheBytes: function () { return frameCacheBytes; },
     handleMedia: handleMedia,
     notifyPage: notifyPage,
     notifyCdn: notifyCdn,
