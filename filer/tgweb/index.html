@@ -418,10 +418,11 @@ async function doClearHistory(){
 function updateJoinButtons(){
   const cb = document.getElementById('clearHistBtn');
   if (cb) { const t = chatTypes[currentChannelId]; cb.classList.toggle('hidden', !(currentChannelId && (t === 'bot' || t === 'private'))); }
-  const show = currentChannelId && !joinedIds.has(currentChannelId);
+  const show = currentChannelId && !joinedIds.has(currentChannelId) && chatTypes[currentChannelId] !== 'private';
+  const isBot = chatTypes[currentChannelId] === 'bot';
   ['joinBtnVideo','joinBtnChat'].forEach(id=>{
     const b = document.getElementById(id);
-    if (b) b.classList.toggle('hidden', !show);
+    if (b) { b.classList.toggle('hidden', !show); b.textContent = isBot ? '开始' : '加入'; }
   });
 }
 async function joinCurrentChannel(){
@@ -431,6 +432,11 @@ async function joinCurrentChannel(){
     if (d.joined?.id) joinedIds.add(d.joined.id);
     joinedIds.add(currentChannelId);
     updateJoinButtons();
+    if (chatTypes[currentChannelId] === 'bot') {
+      // 机器人：已发 /start，聊天页直接刷新出它的回复，不弹框
+      if (!document.getElementById('chatView').classList.contains('hidden')) setTimeout(()=>loadChatPage(false), 1200);
+      return;
+    }
     alert('已加入，返回所有频道就能看到它');
   }catch(e){ alert(e.message); }
 }
@@ -1055,7 +1061,7 @@ async function doSearch(){
 async function joinChannel(ch){
   try{
     const d = await api('/api/join',{method:'POST',body:JSON.stringify({channel:ch})});
-    alert('已加入：'+(d.joined?.title||ch));
+    if (d.joined?.type !== 'bot') alert('已加入：'+(d.joined?.title||ch));
     if (d.joined?.id) { joinedIds.add(d.joined.id); loadChat(d.joined.id, d.joined.title||ch, d.joined.username||''); }
     else loadChannels();
   }catch(e){ alert(e.message); }
@@ -1838,7 +1844,9 @@ async function loadChatPage(appendOlder){
     const chronological = [...d.messages].reverse();
     if (!appendOlder) {
       box.innerHTML = d.messages.length ? chatListHtml(chronological, null)
-        : '<div class="muted">这个频道还没有消息。</div>';
+        : (chatTypes[currentChatChannelId] === 'bot'
+            ? '<div class="muted">还没和这个机器人聊过。<button onclick="joinCurrentChannel()" style="margin-left:6px;padding:4px 12px">开始</button>（发送 /start）</div>'
+            : '<div class="muted">这个频道还没有消息。</div>');
       chatDisplayedIds = new Set(chronological.map(m=>m.msg_id));
       chatMsgHash = {};
       chronological.forEach(m=>{ chatMsgHash[m.msg_id] = msgHash(m); });
@@ -1904,7 +1912,8 @@ async function pollNewChatMessages(){
     if (!fresh.length) return;
     fresh.forEach(m=>{ chatDisplayedIds.add(m.msg_id); chatMsgHash[m.msg_id] = msgHash(m); if (m.msg_id > chatNewestId) chatNewestId = m.msg_id; });
     const box = document.getElementById('chatMessages');
-    if (box.textContent.includes('还没有消息')) box.innerHTML = '';
+    if (box.textContent.includes('还没有消息') || box.textContent.includes('还没和这个机器人聊过')) box.innerHTML = '';
+    joinedIds.add(currentChatChannelId); updateJoinButtons();
     const lastMsgEl = box.querySelector('.chat-msg:last-child');
     const lastDate = lastMsgEl ? lastMsgEl.dataset.date : null;
     box.insertAdjacentHTML('beforeend', chatListHtml(fresh, lastDate));

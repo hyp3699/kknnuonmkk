@@ -613,9 +613,12 @@ _dialogs_lock = asyncio.Lock()
 _DIALOGS_TTL = 300
 
 
-async def _get_dialogs(client):
+async def _get_dialogs(client, max_age=None):
+    # max_age：调用方要的最长缓存秒数（“所有频道”列表用 15 秒：在 Telegram App 里刚和机器人聊过、
+    # 刚加的频道，回到网页列表就能看到，不用等 5 分钟）
+    ttl = _DIALOGS_TTL if max_age is None else min(_DIALOGS_TTL, max_age)
     async with _dialogs_lock:
-        if _dialogs_cache["dialogs"] and time.time() - _dialogs_cache["time"] < _DIALOGS_TTL:
+        if _dialogs_cache["dialogs"] and time.time() - _dialogs_cache["time"] < ttl:
             return _dialogs_cache["dialogs"]
         dialogs = []
         async for dialog in client.iter_dialogs(limit=1000):
@@ -712,6 +715,10 @@ async def search(request: Request, q: str):
         res = await client(SearchRequest(q=search_q, limit=50))
         for c in res.chats:
             add(c)
+        # 机器人在全局搜索里是 users，不在 chats：原来只取 chats，按名字搜机器人搜不到
+        for u in res.users:
+            if getattr(u, "bot", False):
+                add(u)
     except Exception:
         pass
     # 3) 已加入的对话里按名字过滤（中文名、已加的私密频道主要靠这个）
@@ -818,6 +825,16 @@ async def join(request: Request, body: JoinIn):
         if dialog.entity.id == entity.id:
             _mark_recently_joined(entity)
             return {"ok": True, "joined": _chat_info(entity)}
+    # 机器人：“加入”就是像 Telegram App 里点“开始”一样发 /start，之后它就在对话列表里了
+    if isinstance(entity, User) and getattr(entity, "bot", False):
+        try:
+            await client.send_message(entity, "/start")
+        except Exception as e:
+            code, detail = _tg_error(e)
+            raise HTTPException(status_code=code, detail="启动机器人失败：" + str(detail))
+        _mark_recently_joined(entity)
+        _invalidate_dialogs()
+        return {"ok": True, "joined": _chat_info(entity)}
     if not isinstance(entity, Channel):
         raise HTTPException(status_code=400, detail="这不是频道，这是群组/用户，无法用加入频道的方式加入；群组请用邀请链接，点聊天可以直接进入")
     try:
@@ -951,7 +968,7 @@ async def my_channels(request: Request):
     client = await require_login()
     out = []
     seen = set()
-    for dialog in await _get_dialogs(client):
+    for dialog in await _get_dialogs(client, max_age=15):
         e = dialog.entity
         _cache_entity(e)
         # 原来只算 Channel/Chat，机器人是 User，被过滤掉了：刚加入时靠内存里的 _recently_joined
@@ -1529,6 +1546,10 @@ async def send_message(request: Request, body: SendIn):
         if "AdminRequired" in name or "ADMIN" in msg:
             raise HTTPException(status_code=403, detail="这个频道不允许发言，需要管理员权限")
         raise HTTPException(status_code=400, detail=f"发送失败：{msg[:200]}")
+    # 和没聊过的机器人/人发第一条消息后它才进对话列表：标记一下，回到列表马上能看到
+    if isinstance(entity, User):
+        _mark_recently_joined(entity)
+        _invalidate_dialogs()
     return {"ok": True, "message": _message_info(sent)}
 
 
