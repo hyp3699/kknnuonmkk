@@ -1371,11 +1371,47 @@ def _message_info(msg):
 
 
 @app.get("/api/messages")
-async def messages(request: Request, channel_id: int, limit: int = 30, offset_id: int = 0, username: str | None = None):
+async def messages(request: Request, channel_id: int, limit: int = 30, offset_id: int = 0, username: str | None = None,
+                   around_id: int = 0, after_id: int = 0):
     check_web_auth(request)
     client = await require_login()
     limit = max(1, min(limit, 100))
     entity = await _channel_entity(client, channel_id, username)
+    # after_id：取比它新的消息（跳到老消息后往下“加载更新的消息”），按从新到旧返回
+    if after_id > 0:
+        newer = []
+        async for msg in client.iter_messages(entity, min_id=after_id, reverse=True, limit=limit + 1):
+            _cache_msg(channel_id, msg)
+            info = _message_info(msg)
+            if info:
+                newer.append(info)
+        has_newer = len(newer) > limit
+        newer = newer[:limit]
+        newer.reverse()
+        return {"messages": newer, "has_newer": has_newer}
+    # around_id：直接定位到某条消息（机器人搜索结果点进频道，消息可能在几千条以前），
+    # 取它和它前面 limit 条，再取后面 15 条；有更新的消息时 has_newer=True
+    if around_id > 0:
+        older, newer = [], []
+        async for msg in client.iter_messages(entity, offset_id=around_id + 1, limit=limit + 1):
+            _cache_msg(channel_id, msg)
+            info = _message_info(msg)
+            if info:
+                older.append(info)
+        has_more = len(older) > limit
+        older = older[:limit]
+        async for msg in client.iter_messages(entity, min_id=around_id, reverse=True, limit=16):
+            _cache_msg(channel_id, msg)
+            info = _message_info(msg)
+            if info:
+                newer.append(info)
+        has_newer = len(newer) > 15
+        newer = newer[:15]
+        newer.reverse()
+        out = newer + older
+        return {"messages": out, "has_more": has_more,
+                "next_offset_id": older[-1]["msg_id"] if has_more and older else None,
+                "has_newer": has_newer}
     out = []
     async for msg in client.iter_messages(entity, limit=limit + 1, offset_id=offset_id):
         _cache_msg(channel_id, msg)

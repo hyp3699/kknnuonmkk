@@ -277,6 +277,10 @@ a.kb-btn{display:block}
     <button id="chatSearchNextBtn" onclick="loadMoreSearchMessages()">下一页</button>
     <span id="chatSearchNextStatus" class="muted"></span>
   </div>
+  <div id="chatLoadNewerWrap" class="hidden" style="text-align:center;margin:10px 0">
+    <button id="chatLoadNewerBtn" onclick="loadNewerChat()">加载更新的消息</button>
+    <button onclick="backToLatestChat()">回到最新</button>
+  </div>
   <div id="chatNewMsgBar" class="hidden" style="text-align:center;margin:10px 0">
     <button onclick="showNewChatMessages()">有新消息，点击查看</button>
   </div>
@@ -547,7 +551,7 @@ function snapView(){
   return {kind: 'chat', id: currentChannelId, y, html: document.getElementById('chatMessages').innerHTML,
     wrapHidden: w.classList.contains('hidden'), btn: document.getElementById('chatLoadMoreBtn').textContent,
     chatOldestId, chatHasMore, chatDisplayedIds: new Set(chatDisplayedIds), chatMsgHash: Object.assign({}, chatMsgHash),
-    chatNewestId, chatSearching, chatSearchQ, chatSearchOffset, chatSearchHasMore,
+    chatNewestId, chatSearching, chatSearchQ, chatSearchOffset, chatSearchHasMore, chatJumpMode,
     searchVal: (document.getElementById('chatSearchInput')||{}).value || '',
     clearHidden: document.getElementById('clearChatSearchBtn').classList.contains('hidden'),
     nextHidden: document.getElementById('chatSearchNextWrap').classList.contains('hidden')};
@@ -571,6 +575,7 @@ function restoreView(sn, title, username){
     const b = document.getElementById('chatLoadMoreBtn'); b.disabled = false; b.textContent = sn.btn;
     chatOldestId = sn.chatOldestId; chatHasMore = sn.chatHasMore; chatDisplayedIds = sn.chatDisplayedIds;
     chatMsgHash = sn.chatMsgHash; chatNewestId = sn.chatNewestId;
+    setChatJumpMode(!!sn.chatJumpMode);
     chatSearching = sn.chatSearching; chatSearchQ = sn.chatSearchQ; chatSearchOffset = sn.chatSearchOffset; chatSearchHasMore = sn.chatSearchHasMore;
     const csi = document.getElementById('chatSearchInput'); if (csi) csi.value = sn.searchVal;
     document.getElementById('clearChatSearchBtn').classList.toggle('hidden', sn.clearHidden);
@@ -749,8 +754,7 @@ async function openChannelLink(username, msgId){
     const d = await api('/api/resolve?username='+encodeURIComponent(username));
     noteChatTypes([d]);
     if (currentChannelId && currentChannelId !== d.id) pushNavStack();
-    await loadChat(d.id, d.title||username, d.username||username);
-    if (msgId) await jumpToChatMessage(Number(msgId));
+    await loadChat(d.id, d.title||username, d.username||username, msgId ? {around: Number(msgId)} : {});
     return true;
   }catch(e){
     // 本页解析失败（私密、用户名不对、请求失败等）也不弹错：是链接就在本页打开，
@@ -810,8 +814,7 @@ async function openTmeLink(url){
           if (found) { title = found.title || ''; username = found.username || ''; }
         }catch(e){}
         if (currentChannelId && currentChannelId !== cid) pushNavStack();
-        await loadChat(cid, title, username);
-        if (mid) await jumpToChatMessage(mid);
+        await loadChat(cid, title, username, mid ? {around: mid} : {});
       }catch(e){ openInPage(u); }
       return;
     }
@@ -839,22 +842,72 @@ function highlightChatMessage(el){
   el.classList.add('highlight');
   setTimeout(()=>{ el.classList.remove('highlight'); }, 3000);
 }
+// 跳到某条消息：已经在屏幕上就直接滚过去；不在就按那条消息定位重新加载（老消息也一步到位），
+// 原来是往回翻最多 10 页（300 条），机器人搜到的视频常在几千条以前，就停在最新消息那里不动了。
 async function jumpToChatMessage(msgId){
-  // 先在已经加载的消息里找，找不到就往更早翻，最多再翻 10 页（300 条），
-  // 再找不到就停在频道里，用户可以继续点“加载更早的消息”手动找
-  for (let i = 0; i <= 10; i++) {
-    const el = document.querySelector(`.chat-msg[data-msg-id="${msgId}"]`);
-    if (el) {
-      el.scrollIntoView({behavior:'smooth', block:'center'});
-      highlightChatMessage(el);
-      return true;
-    }
-    if (!chatHasMore) break;
-    await loadOlderChat();
-  }
   const el = document.querySelector(`.chat-msg[data-msg-id="${msgId}"]`);
   if (el) { el.scrollIntoView({behavior:'smooth', block:'center'}); highlightChatMessage(el); return true; }
-  return false;
+  return await loadChatAround(msgId);
+}
+let chatJumpMode = false;   // true：屏幕上是跳过去的老消息，下面还有更新的消息没加载（这时不往底下贴新消息）
+function setChatJumpMode(on){
+  chatJumpMode = !!on;
+  const w = document.getElementById('chatLoadNewerWrap');
+  if (w) w.classList.toggle('hidden', !chatJumpMode);
+  const b = document.getElementById('chatLoadNewerBtn');
+  if (b) { b.disabled = false; b.textContent = '加载更新的消息'; }
+}
+function chatUrlBase(){
+  return `/api/messages?channel_id=${currentChatChannelId}&limit=30` + (currentChannelUsername ? `&username=${encodeURIComponent(currentChannelUsername)}` : '');
+}
+async function loadChatAround(msgId){
+  if (!msgId || !currentChatChannelId) return false;
+  try{
+    const d = await api(chatUrlBase() + `&around_id=${msgId}`);
+    if (!d.messages || !d.messages.length) return false;
+    const box = document.getElementById('chatMessages');
+    const chronological = [...d.messages].reverse();
+    box.innerHTML = chatListHtml(chronological, null);
+    chatDisplayedIds = new Set(chronological.map(m=>m.msg_id));
+    chatMsgHash = {};
+    chronological.forEach(m=>{ chatMsgHash[m.msg_id] = msgHash(m); });
+    chatNewestId = Math.max(...chronological.map(m=>m.msg_id));
+    chatHasMore = !!d.has_more;
+    chatOldestId = d.next_offset_id || chatOldestId;
+    const wrap = document.getElementById('chatLoadMoreWrap');
+    wrap.classList.toggle('hidden', !chatHasMore);
+    const btn = document.getElementById('chatLoadMoreBtn'); btn.disabled = false; btn.textContent = '加载更早的消息';
+    hideChatNewMsgBar();
+    setChatJumpMode(!!d.has_newer);
+    const el = document.querySelector(`.chat-msg[data-msg-id="${msgId}"]`)
+      || [...document.querySelectorAll('.chat-msg[data-msg-id]')].find(e=>Number(e.dataset.msgId) <= msgId);
+    if (el) { el.scrollIntoView({behavior:'auto', block:'center'}); highlightChatMessage(el); }
+    return true;
+  }catch(e){ return false; }
+}
+async function loadNewerChat(){
+  const b = document.getElementById('chatLoadNewerBtn');
+  if (!chatJumpMode || (b && b.disabled)) return;
+  if (b) { b.disabled = true; b.textContent = '正在加载…'; }
+  try{
+    const d = await api(chatUrlBase() + `&after_id=${chatNewestId}`);
+    const fresh = [...(d.messages||[])].reverse().filter(m=>!chatDisplayedIds.has(m.msg_id));
+    fresh.forEach(m=>{ chatDisplayedIds.add(m.msg_id); chatMsgHash[m.msg_id] = msgHash(m); if (m.msg_id > chatNewestId) chatNewestId = m.msg_id; });
+    const box = document.getElementById('chatMessages');
+    const lastMsgEl = box.querySelector('.chat-msg:last-child');
+    if (fresh.length) box.insertAdjacentHTML('beforeend', chatListHtml(fresh, lastMsgEl ? lastMsgEl.dataset.date : null));
+    dedupeDateSeps(box);
+    setChatJumpMode(!!d.has_newer);
+  }catch(e){
+    if (b) { b.disabled = false; b.textContent = '加载更新的消息'; }
+    alert(e.message);
+  }
+}
+async function backToLatestChat(){
+  setChatJumpMode(false);
+  chatOldestId = 0; chatHasMore = false;
+  chatDisplayedIds = new Set(); chatMsgHash = {}; chatNewestId = 0;
+  await loadChatPage(false);
 }
 async function webLogin(){
   const user = document.getElementById('webUser').value.trim();
@@ -1828,9 +1881,12 @@ async function loadChat(channelId, title, username='', opts={}){
   document.getElementById('chatSearchNextWrap').classList.add('hidden');
   chatOldestId = 0; chatHasMore = false;
   chatDisplayedIds = new Set(); chatMsgHash = {}; chatNewestId = 0; hideChatNewMsgBar();
+  setChatJumpMode(false);
   showView('chatView');
   if (opts.push !== false) tgwebPushState();
   window.scrollTo({top:0,behavior:'smooth'});
+  // 带了要跳的消息号：直接按那条消息定位加载，不先加载最新一页再往回翻
+  if (opts.around) { if (await loadChatAround(Number(opts.around))) return; }
   await loadChatPage(false);
 }
 async function loadChatPage(appendOlder){
@@ -1910,6 +1966,7 @@ async function pollNewChatMessages(){
     });
     const fresh = chronological.filter(m=>!chatDisplayedIds.has(m.msg_id));
     if (!fresh.length) return;
+    if (chatJumpMode) return;   // 正在看跳过去的老消息：中间还隔着没加载的，新消息不往底下贴（点“回到最新”再看）
     fresh.forEach(m=>{ chatDisplayedIds.add(m.msg_id); chatMsgHash[m.msg_id] = msgHash(m); if (m.msg_id > chatNewestId) chatNewestId = m.msg_id; });
     const box = document.getElementById('chatMessages');
     if (box.textContent.includes('还没有消息') || box.textContent.includes('还没和这个机器人聊过')) box.innerHTML = '';
@@ -2009,6 +2066,7 @@ async function sendChatMessage(){
   input.value = '';
   try{
     const d = await api('/api/send',{method:'POST', body:JSON.stringify({channel_id: currentChatChannelId, text, username: currentChannelUsername || null})});
+    if (chatJumpMode) { await backToLatestChat(); return; }   // 在看老消息时发了消息：回到最新，能看到自己发的和回复
     const box = document.getElementById('chatMessages');
     if (box.textContent.includes('还没有消息')) box.innerHTML = '';
     if (d.message && d.message.msg_id) {
