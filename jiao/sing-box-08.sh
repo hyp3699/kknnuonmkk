@@ -4491,7 +4491,7 @@ uninstall_singbox() {
                 systemctl daemon-reload || true
             fi
            # fanout 面板一起卸干净（P2-6）：只清面板自身（服务/二进制/数据/旧菜单/反代 conf/日志），不动 Go 与隧道网络
-           if [ -x "$FANOUT_BIN" ] || [ -d "$FANOUT_WORK_DIR" ] || [ -f "$(fanout_unit_file)" ]; then
+           if fanout_installed || [ -d "$FANOUT_WORK_DIR" ] || [ -f "$(fanout_unit_file)" ]; then
                yellow "正在卸载网页面板 fanout..."
                if fanout_running; then
                    fanout_svc_stop || yellow "停止 fanout 服务时报错，下面确认进程是否已退出"
@@ -4502,7 +4502,8 @@ uninstall_singbox() {
                fi
                rm -f "$(fanout_unit_file)" "${FANOUT_UNIT_DIR}/${FANOUT_UNIT}.service" "${FANOUT_INITD_DIR}/${FANOUT_UNIT}"
                fanout_svc_daemon_reload
-               rm -f "$FANOUT_BIN" "$FANOUT_OLD_MENU"
+               fanout_agent_installed || rm -f "$FANOUT_BIN"
+               rm -f "$FANOUT_OLD_MENU"
                rm -rf "$FANOUT_WORK_DIR"
                rm -f "$FANOUT_NGX" "$FANOUT_LOG_FILE"
            fi
@@ -14374,7 +14375,8 @@ FANOUT_WAIT_TRIES="${FANOUT_WAIT_TRIES:-15}"
 
 # 装了没：只有二进制可执行才算（只剩数据目录不算已安装，否则会跳过安装直接拉起不存在的服务）
 fanout_installed() {
-    [ -x "$FANOUT_BIN" ]
+    [ -x "$FANOUT_BIN" ] || return 1
+    [ -f "$(fanout_unit_file)" ] || ! fanout_agent_installed
 }
 
 # systemd 与 OpenRC 两套：能 systemctl 且确实由 systemd 引导才算 systemd
@@ -14672,6 +14674,7 @@ fanout_enable() {
             red "安装脚本跑完了，但还是没找到 $FANOUT_BIN"
             return 1
         fi
+        fanout_agent_restart_if_installed
     fi
 
     # 旧版本留下的 f 快捷命令已经没人维护，顺手清掉
@@ -15141,55 +15144,45 @@ _fanout_rollback_to_backup() {
     sleep 1
     if fanout_running; then
         green "已恢复旧版本 $(fanout_version) 并拉起"
+        fanout_agent_restart_if_installed
         return 0
     fi
     red "旧版本拉起后进程未在运行"
     return 1
 }
 
-# ── 更新面板 ──────────────────────────────────────────
-# 沿用 f 菜单的做法：先问 GitHub API 拿 tag，再按 tag 下载对应架构的包，
-# 校验新二进制能跑（-version），停服务替换，数据目录不动，最后清掉旧 f。
-fanout_update() {
-    if ! fanout_installed; then
-        red "网页面板还没安装"
-        return 1
-    fi
-    local arch goarch tmp tag cur url checksums_url
+# ── 下载 release 包（面板更新与被控安装共用） ─────────
+_fanout_goarch() {
+    local arch
     arch=$(uname -m)
     case "$arch" in
-        x86_64) goarch=amd64 ;;
-        aarch64|arm64) goarch=arm64 ;;
-        *) red "不支持的架构 ${arch}"; return 1 ;;
+        x86_64) echo amd64 ;;
+        aarch64|arm64) echo arm64 ;;
+        *) red "不支持的架构 ${arch}" >&2; return 1 ;;
     esac
+}
 
-    cur=$(fanout_version)
-    echo -e "\n  当前 ${cur:--}"
-    tag=$(curl -fsSL --max-time 15 -H 'Accept: application/vnd.github+json' \
-              "https://api.github.com/repos/hyp3699/fanout/releases/latest" 2>/dev/null |
-          sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+_fanout_latest_tag() {
+    curl -fsSL --max-time 15 -H 'Accept: application/vnd.github+json' \
+        "https://api.github.com/repos/hyp3699/fanout/releases/latest" 2>/dev/null |
+        sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1
+}
+
+# $1=tag（空则 latest） $2=goarch $3=临时目录；成功后 $3/fanout 可用
+_fanout_fetch_pkg() {
+    local tag="$1" goarch="$2" tmp="$3" url checksums_url
     if [ -n "$tag" ]; then
-        echo "  最新 ${tag}"
         url="https://github.com/hyp3699/fanout/releases/download/${tag}/fanout-linux-${goarch}.tar.gz"
     else
-        yellow "获取最新版本号失败，改用 latest 地址"
         url="https://github.com/hyp3699/fanout/releases/latest/download/fanout-linux-${goarch}.tar.gz"
-    fi
-    # 版本相同直接跳过，不停服、不重装（P2-3）
-    if [ -n "$tag" ] && [ "${cur#v}" = "${tag#v}" ]; then
-        green "已是最新版本 ${tag}，无需更新"
-        return 0
     fi
     if [ -n "$tag" ]; then
         checksums_url="https://github.com/hyp3699/fanout/releases/download/${tag}/checksums.txt"
     else
         checksums_url="https://github.com/hyp3699/fanout/releases/latest/download/checksums.txt"
     fi
-    tmp=$(mktemp -d)
-    echo "  正在下载..."
     if ! curl -fsSL --max-time 120 "$url" -o "$tmp/f.tar.gz"; then
         red "下载失败"
-        rm -rf "$tmp"
         return 1
     fi
     # release 里有 checksums.txt 就校验 sha256，校验失败不安装（P2-3）
@@ -15200,7 +15193,6 @@ fanout_update() {
             actual=$(sha256sum "$tmp/f.tar.gz" | awk '{print $1}')
             if [ "$expected" != "$actual" ]; then
                 red "下载包 sha256 校验失败（期望 ${expected}，实际 ${actual}），已取消安装"
-                rm -rf "$tmp"
                 return 1
             fi
         else
@@ -15211,11 +15203,42 @@ fanout_update() {
     fi
     if ! tar xzf "$tmp/f.tar.gz" -C "$tmp" || [ ! -s "$tmp/fanout" ]; then
         red "解压失败"
-        rm -rf "$tmp"
         return 1
     fi
     if ! "$tmp/fanout" -version >/dev/null 2>&1; then
         red "下载的程序无法运行，已取消"
+        return 1
+    fi
+    return 0
+}
+
+# ── 更新面板 ──────────────────────────────────────────
+# 沿用 f 菜单的做法：先问 GitHub API 拿 tag，再按 tag 下载对应架构的包，
+# 校验新二进制能跑（-version），停服务替换，数据目录不动，最后清掉旧 f。
+fanout_update() {
+    if ! fanout_installed; then
+        red "网页面板还没安装"
+        return 1
+    fi
+    local goarch tmp tag cur
+    goarch=$(_fanout_goarch) || return 1
+
+    cur=$(fanout_version)
+    echo -e "\n  当前 ${cur:--}"
+    tag=$(_fanout_latest_tag)
+    if [ -n "$tag" ]; then
+        echo "  最新 ${tag}"
+    else
+        yellow "获取最新版本号失败，改用 latest 地址"
+    fi
+    # 版本相同直接跳过，不停服、不重装（P2-3）
+    if [ -n "$tag" ] && [ "${cur#v}" = "${tag#v}" ]; then
+        green "已是最新版本 ${tag}，无需更新"
+        return 0
+    fi
+    tmp=$(mktemp -d)
+    echo "  正在下载..."
+    if ! _fanout_fetch_pkg "$tag" "$goarch" "$tmp"; then
         rm -rf "$tmp"
         return 1
     fi
@@ -15295,6 +15318,7 @@ fanout_update() {
         fi
     fi
     green "已更新到 $(fanout_version)"
+    fanout_agent_restart_if_installed
     fanout_show_addr
 }
 
@@ -15414,7 +15438,8 @@ fanout_uninstall() {
     fanout_clean_nginx
 
     yellow "[5/7] 删除服务与程序..."
-    rm -f "$unit" "$FANOUT_BIN" "$FANOUT_OLD_MENU"
+    rm -f "$unit" "$FANOUT_OLD_MENU"
+    fanout_agent_installed || rm -f "$FANOUT_BIN"
     rm -f "${FANOUT_UNIT_DIR}/${FANOUT_UNIT}.service" "${FANOUT_INITD_DIR}/${FANOUT_UNIT}"
     fanout_svc_daemon_reload
 
@@ -15427,6 +15452,423 @@ fanout_uninstall() {
     echo
     green "网页面板已彻底卸载（程序、数据、Go 都已清理）。"
     green "sing-box 与 nginx 本身、证书目录都保留。"
+}
+
+# ══════════════════ 被控模式（fanout agent） ══════════════════
+FANOUT_AGENT_UNIT="${FANOUT_AGENT_UNIT:-fanout-agent}"
+FANOUT_AGENT_PORT_FILE="${FANOUT_AGENT_PORT_FILE:-/etc/fanout-agent.port}"
+FANOUT_AGENT_LOG_FILE="${FANOUT_AGENT_LOG_FILE:-/var/log/${FANOUT_AGENT_UNIT}.log}"
+
+fanout_agent_unit_file() {
+    if fanout_is_systemd; then
+        echo "${FANOUT_UNIT_DIR}/${FANOUT_AGENT_UNIT}.service"
+    else
+        echo "${FANOUT_INITD_DIR}/${FANOUT_AGENT_UNIT}"
+    fi
+}
+
+fanout_agent_installed() {
+    [ -f "$(fanout_agent_unit_file)" ]
+}
+
+fanout_agent_running() {
+    if fanout_is_systemd; then
+        systemctl is-active --quiet "$FANOUT_AGENT_UNIT" 2>/dev/null
+    else
+        rc-service "$FANOUT_AGENT_UNIT" status >/dev/null 2>&1
+    fi
+}
+
+# $1 = start | stop | restart
+fanout_agent_svc() {
+    local out rc=0
+    if fanout_is_systemd; then
+        case "$1" in
+            start)   out=$(systemctl enable --now "$FANOUT_AGENT_UNIT" 2>&1) || rc=$? ;;
+            stop)    out=$(systemctl disable --now "$FANOUT_AGENT_UNIT" 2>&1) || rc=$? ;;
+            restart) out=$(systemctl restart "$FANOUT_AGENT_UNIT" 2>&1) || rc=$? ;;
+        esac
+    elif command -v rc-service >/dev/null 2>&1; then
+        case "$1" in
+            start)
+                rc-update add "$FANOUT_AGENT_UNIT" default >/dev/null 2>&1
+                out=$(rc-service "$FANOUT_AGENT_UNIT" start 2>&1) || rc=$? ;;
+            stop)
+                out=$(rc-service "$FANOUT_AGENT_UNIT" stop 2>&1) || rc=$?
+                rc-update del "$FANOUT_AGENT_UNIT" default >/dev/null 2>&1 ;;
+            restart) out=$(rc-service "$FANOUT_AGENT_UNIT" restart 2>&1) || rc=$? ;;
+        esac
+    else
+        red "没有 systemd / OpenRC"
+        return 1
+    fi
+    [ "$rc" -ne 0 ] && red "${out}"
+    return "$rc"
+}
+
+fanout_agent_logs() {
+    if fanout_is_systemd; then
+        journalctl -u "$FANOUT_AGENT_UNIT" -n "${1:-20}" --no-pager 2>/dev/null
+    else
+        tail -n "${1:-20}" "$FANOUT_AGENT_LOG_FILE" 2>/dev/null
+    fi
+}
+
+fanout_agent_status_raw() {
+    [ -x "$FANOUT_BIN" ] && "$FANOUT_BIN" agent status 2>/dev/null
+}
+
+fanout_agent_port() {
+    local p=""
+    if [ -x "$FANOUT_BIN" ]; then
+        p=$(fanout_agent_status_raw | grep -ioE '(端口|port)[^0-9]{0,8}[0-9]{1,5}' | grep -oE '[0-9]+$' | head -1)
+        [ -z "$p" ] && p=$("$FANOUT_BIN" agent info 2>/dev/null | grep -oE '@[^#[:space:]]+:[0-9]+' | grep -oE '[0-9]+$' | head -1)
+    fi
+    [ -z "$p" ] && p=$(tr -dc '0-9' < "$FANOUT_AGENT_PORT_FILE" 2>/dev/null)
+    echo "$p"
+}
+
+fanout_agent_paired() {
+    local s
+    s=$(fanout_agent_status_raw)
+    case "$s" in
+        *未配对*) return 1 ;;
+        *已配对*) return 0 ;;
+    esac
+    [ -x "$FANOUT_BIN" ] && "$FANOUT_BIN" agent info 2>/dev/null | grep -q '已配对'
+}
+
+fanout_agent_terminal_text() {
+    local l
+    l=$(fanout_agent_status_raw | grep -iE '终端|terminal' | head -1)
+    if printf '%s' "$l" | grep -qiE '\boff\b|关|禁用|false|disabled'; then
+        echo "关"
+    elif printf '%s' "$l" | grep -qiE '\bon\b|开|启用|true|enabled'; then
+        echo "开"
+    else
+        echo "-"
+    fi
+}
+
+fanout_agent_status_line() {
+    if ! fanout_agent_installed; then
+        echo "状态：未安装"
+        return
+    fi
+    local st pr
+    fanout_agent_running && st="运行中" || st="未运行"
+    fanout_agent_paired && pr="已配对" || pr="未配对"
+    echo "状态：${st}    端口：$(fanout_agent_port)    ${pr}"
+}
+
+fanout_agent_rand_port() {
+    local p ssh
+    ssh=" $(get_ssh_ports 2>/dev/null) "
+    while true; do
+        p=$(shuf -i 20000-60000 -n 1)
+        case "$ssh" in *" $p "*) continue ;; esac
+        port_is_used "$p" tcp && continue
+        echo "$p"
+        return
+    done
+}
+
+# $1 = 默认端口  $2 = 当前端口（可空）；结果写 FANOUT_AGENT_NEWPORT
+fanout_agent_ask_port() {
+    local def="$1" cur="$2" p
+    while true; do
+        read -rp "端口 [${def}]: " p
+        p=${p:-$def}
+        if ! [[ "$p" =~ ^[0-9]+$ ]] || [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
+            red "端口无效"
+            continue
+        fi
+        if [ "$p" != "$cur" ] && port_is_used "$p" tcp; then
+            red "端口 ${p} 已被占用"
+            continue
+        fi
+        FANOUT_AGENT_NEWPORT="$p"
+        return 0
+    done
+}
+
+fanout_agent_fw_allow() {
+    [ -n "$1" ] || return 0
+    allow_port "$1/tcp" >/dev/null 2>&1 || yellow "放行端口 $1 失败"
+}
+
+fanout_agent_fw_remove() {
+    local p="$1"
+    [ -n "$p" ] && [ "$p" != "443" ] || return 0
+    case " $(get_ssh_ports 2>/dev/null) " in *" $p "*) return 0 ;; esac
+    command_exists nft || return 0
+    purge_port_rules "$p" >/dev/null 2>&1 || true
+    save_nft_rules 2>/dev/null || true
+}
+
+fanout_agent_write_unit() {
+    local f
+    f=$(fanout_agent_unit_file)
+    mkdir -p "$(dirname "$f")"
+    if fanout_is_systemd; then
+        cat > "$f" <<UNITEOF
+[Unit]
+Description=fanout agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${FANOUT_BIN} agent run
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+        systemctl daemon-reload >/dev/null 2>&1
+    else
+        cat > "$f" <<INITEOF
+#!/sbin/openrc-run
+name="${FANOUT_AGENT_UNIT}"
+command="${FANOUT_BIN}"
+command_args="agent run"
+command_background=true
+pidfile="/run/${FANOUT_AGENT_UNIT}.pid"
+output_log="${FANOUT_AGENT_LOG_FILE}"
+error_log="${FANOUT_AGENT_LOG_FILE}"
+respawn_delay=3
+respawn_max=0
+supervisor=supervise-daemon
+depend() { need net; after firewall; }
+INITEOF
+        chmod +x "$f"
+    fi
+}
+
+# 面板更新/重装换了二进制后，在跑的被控进程一起重启
+fanout_agent_restart_if_installed() {
+    fanout_agent_installed && fanout_agent_running || return 0
+    fanout_agent_svc restart >/dev/null && green "被控服务已重启"
+}
+
+# 二进制拉到最新：面板装着就走面板更新，否则只装二进制
+fanout_agent_ensure_bin() {
+    local goarch tag cur tmp
+    goarch=$(_fanout_goarch) || return 1
+    tag=$(_fanout_latest_tag)
+    if [ -x "$FANOUT_BIN" ]; then
+        cur=$(fanout_version)
+        if [ -z "$tag" ]; then
+            yellow "获取最新版本号失败，沿用 ${cur}"
+            return 0
+        fi
+        if [ "${cur#v}" = "${tag#v}" ]; then
+            green "已是最新 ${tag}"
+            return 0
+        fi
+        if [ -f "$(fanout_unit_file)" ]; then
+            fanout_update
+            return
+        fi
+    fi
+    tmp=$(mktemp -d) || return 1
+    echo "  正在下载 ${tag:-latest}..."
+    if ! _fanout_fetch_pkg "$tag" "$goarch" "$tmp"; then
+        rm -rf "$tmp"
+        return 1
+    fi
+    mkdir -p "$(dirname "$FANOUT_BIN")"
+    if ! install -m 755 "$tmp/fanout" "$FANOUT_BIN"; then
+        red "安装 ${FANOUT_BIN} 失败"
+        rm -rf "$tmp"
+        return 1
+    fi
+    rm -rf "$tmp"
+    hash -r 2>/dev/null || true
+    green "fanout $(fanout_version)"
+}
+
+fanout_agent_show_info() {
+    if ! fanout_agent_installed; then
+        yellow "被控模式未安装"
+        return 1
+    fi
+    local s
+    s=$("$FANOUT_BIN" agent info 2>&1)
+    echo
+    printf '  \033[1m%s\033[0m\n' "$s"
+    echo
+}
+
+fanout_agent_wait_running() {
+    local i
+    for i in 1 2 3; do
+        sleep 1
+        fanout_agent_running && return 0
+    done
+    red "被控服务未运行，日志："
+    fanout_agent_logs 20
+    return 1
+}
+
+fanout_agent_install() {
+    local cur="" port out
+    fanout_agent_ensure_bin || return 1
+    fanout_agent_installed && cur=$(fanout_agent_port)
+    fanout_agent_ask_port "${cur:-$(fanout_agent_rand_port)}" "$cur"
+    port="$FANOUT_AGENT_NEWPORT"
+    if ! out=$("$FANOUT_BIN" agent init --port "$port" 2>&1); then
+        red "初始化失败：${out}"
+        if [ ! -f "$(fanout_unit_file)" ] && ! fanout_agent_installed; then
+            rm -f "$FANOUT_BIN"
+        fi
+        return 1
+    fi
+    if [ "$(fanout_agent_port)" != "$port" ]; then
+        if ! out=$("$FANOUT_BIN" agent set-port "$port" 2>&1); then
+            red "设置端口失败：${out}"
+            return 1
+        fi
+    fi
+    echo "$port" > "$FANOUT_AGENT_PORT_FILE" 2>/dev/null
+    fanout_agent_fw_allow "$port"
+    [ -n "$cur" ] && [ "$cur" != "$port" ] && fanout_agent_fw_remove "$cur"
+    fanout_agent_write_unit
+    if fanout_agent_running; then
+        fanout_agent_svc restart || return 1
+    else
+        fanout_agent_svc start || return 1
+    fi
+    fanout_agent_wait_running || return 1
+    green "被控模式已开启"
+    fanout_agent_show_info
+}
+
+fanout_agent_change_port() {
+    fanout_agent_installed || { yellow "被控模式未安装"; return 1; }
+    local old port out
+    old=$(fanout_agent_port)
+    echo "  当前端口：${old:--}"
+    fanout_agent_ask_port "$(fanout_agent_rand_port)" "$old"
+    port="$FANOUT_AGENT_NEWPORT"
+    [ "$port" = "$old" ] && { yellow "端口未变"; return 0; }
+    if ! out=$("$FANOUT_BIN" agent set-port "$port" 2>&1); then
+        red "修改失败：${out}"
+        return 1
+    fi
+    echo "$port" > "$FANOUT_AGENT_PORT_FILE" 2>/dev/null
+    fanout_agent_fw_allow "$port"
+    fanout_agent_fw_remove "$old"
+    if fanout_agent_running; then
+        fanout_agent_svc restart || return 1
+        fanout_agent_wait_running || return 1
+    fi
+    green "端口已改为 ${port}"
+    fanout_agent_show_info
+}
+
+fanout_agent_reset() {
+    fanout_agent_installed || { yellow "被控模式未安装"; return 1; }
+    local yn out
+    read -rp "确定重置配对？(y/N): " yn
+    [[ "$yn" =~ ^[Yy]$ ]] || { yellow "已取消"; return 0; }
+    if ! out=$("$FANOUT_BIN" agent reset 2>&1); then
+        red "重置失败：${out}"
+        return 1
+    fi
+    if fanout_agent_running; then
+        fanout_agent_svc restart || return 1
+    else
+        fanout_agent_svc start || return 1
+    fi
+    fanout_agent_wait_running || return 1
+    green "已重置"
+    fanout_agent_show_info
+}
+
+fanout_agent_toggle_terminal() {
+    fanout_agent_installed || { yellow "被控模式未安装"; return 1; }
+    local cur to yn out
+    cur=$(fanout_agent_terminal_text)
+    [ "$cur" = "开" ] && to=off || to=on
+    echo "  网页终端：${cur}"
+    read -rp "$( [ "$to" = on ] && echo "开启" || echo "关闭" )？(y/N): " yn
+    [[ "$yn" =~ ^[Yy]$ ]] || { yellow "已取消"; return 0; }
+    if ! out=$("$FANOUT_BIN" agent terminal "$to" 2>&1); then
+        red "设置失败：${out}"
+        return 1
+    fi
+    if fanout_agent_running; then
+        fanout_agent_svc restart || return 1
+        fanout_agent_wait_running || return 1
+    fi
+    green "网页终端：$(fanout_agent_terminal_text)"
+}
+
+fanout_agent_toggle_run() {
+    fanout_agent_installed || { yellow "被控模式未安装"; return 1; }
+    if fanout_agent_running; then
+        fanout_agent_svc stop || return 1
+        sleep 1
+        fanout_agent_running && { red "停止失败"; return 1; }
+        green "已停止"
+    else
+        fanout_agent_svc start || return 1
+        fanout_agent_wait_running || return 1
+        green "已启动"
+    fi
+}
+
+fanout_agent_uninstall() {
+    fanout_agent_installed || { yellow "被控模式未安装"; return 0; }
+    local yn port
+    read -rp "确定卸载被控？(y/N): " yn
+    [[ "$yn" =~ ^[Yy]$ ]] || { yellow "已取消"; return 0; }
+    port=$(fanout_agent_port)
+    fanout_agent_svc stop >/dev/null 2>&1
+    rm -f "$(fanout_agent_unit_file)" "${FANOUT_UNIT_DIR}/${FANOUT_AGENT_UNIT}.service" "${FANOUT_INITD_DIR}/${FANOUT_AGENT_UNIT}"
+    fanout_svc_daemon_reload
+    fanout_agent_fw_remove "$port"
+    rm -f "$FANOUT_AGENT_PORT_FILE"
+    if [ ! -f "$(fanout_unit_file)" ]; then
+        rm -f "$FANOUT_BIN" "$FANOUT_BIN.bak"
+    fi
+    green "被控已卸载"
+}
+
+fanout_agent_menu() {
+    local choice
+    while true; do
+        clear
+        green "================ 被控模式 ================"
+        echo
+        echo -e "  $(fanout_agent_status_line)"
+        echo
+        green   "1. 安装/更新并开启"
+        skyblue "2. 查看连接串"
+        skyblue "3. 修改端口"
+        skyblue "4. 重置配对"
+        skyblue "5. 网页终端 开/关"
+        skyblue "6. 停止/启动"
+        red     "7. 卸载被控"
+        echo
+        green "0. 返回"
+        echo
+        read -rp "请选择: " choice
+        case "$choice" in
+            1) fanout_agent_install; read -rp "按回车返回..." _ ;;
+            2) fanout_agent_show_info; read -rp "按回车返回..." _ ;;
+            3) fanout_agent_change_port; read -rp "按回车返回..." _ ;;
+            4) fanout_agent_reset; read -rp "按回车返回..." _ ;;
+            5) fanout_agent_toggle_terminal; read -rp "按回车返回..." _ ;;
+            6) fanout_agent_toggle_run; read -rp "按回车返回..." _ ;;
+            7) fanout_agent_uninstall; read -rp "按回车返回..." _ ;;
+            0) return ;;
+            '') continue ;;
+            *) red "无效选项"; sleep 1 ;;
+        esac
+    done
 }
 
 # 网页面板菜单：原来 f 快捷命令的全部功能都在这里
@@ -15455,7 +15897,8 @@ fanout_menu() {
         skyblue "11. 更新面板到最新版"
         skyblue "12. IPv6 防漏开关"
         purple  "13. 域名设置（添加/更换/移除）"
-        red     "14. 彻底卸载面板（含数据与 Go）"
+        purple  "14. 被控模式"
+        red     "15. 彻底卸载面板（含数据与 Go）"
         echo
         green "0. 返回主菜单"
         echo
@@ -15488,7 +15931,8 @@ fanout_menu() {
             11) fanout_update; read -rp "按回车返回..." _ ;;
             12) fanout_toggle_ipv6; read -rp "按回车返回..." _ ;;
             13) fanout_domain_menu ;;
-            14) fanout_uninstall; read -rp "按回车返回..." _ ;;
+            14) fanout_agent_menu ;;
+            15) fanout_uninstall; read -rp "按回车返回..." _ ;;
             0) return ;;
             '') continue ;;
             *) red "无效选项"; sleep 1 ;;
