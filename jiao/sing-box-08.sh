@@ -4504,7 +4504,7 @@ uninstall_singbox() {
                fanout_svc_daemon_reload
                fanout_agent_installed || rm -f "$FANOUT_BIN"
                rm -f "$FANOUT_OLD_MENU"
-               rm -rf "$FANOUT_WORK_DIR"
+               fanout_rm_workdir
                rm -f "$FANOUT_NGX" "$FANOUT_LOG_FILE"
            fi
            rm -rf "${work_dir}" || true
@@ -15444,7 +15444,7 @@ fanout_uninstall() {
     fanout_svc_daemon_reload
 
     yellow "[6/7] 删除全部数据 ${FANOUT_WORK_DIR}..."
-    rm -rf "$FANOUT_WORK_DIR"
+    fanout_rm_workdir
 
     yellow "[7/7] 删除安装的 Go..."
     fanout_clean_go
@@ -15464,6 +15464,14 @@ fanout_agent_unit_file() {
         echo "${FANOUT_UNIT_DIR}/${FANOUT_AGENT_UNIT}.service"
     else
         echo "${FANOUT_INITD_DIR}/${FANOUT_AGENT_UNIT}"
+    fi
+}
+
+fanout_rm_workdir() {
+    if fanout_agent_installed && [ -d "$FANOUT_WORK_DIR/agent" ]; then
+        find "$FANOUT_WORK_DIR" -mindepth 1 -maxdepth 1 ! -name agent -exec rm -rf {} +
+    else
+        rm -rf "$FANOUT_WORK_DIR"
     fi
 }
 
