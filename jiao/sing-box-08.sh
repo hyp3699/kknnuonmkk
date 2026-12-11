@@ -11273,7 +11273,7 @@ fail2ban_manage() {
             current_bantime=$(grep -hE '^[[:space:]]*bantime[[:space:]]*=' /etc/fail2ban/jail.d/99-script-sshd-nftables.local 2>/dev/null | tail -1 | sed -E 's/.*=[[:space:]]*//' | tr -d ' ')
             current_findtime=${current_findtime:-10m}
             current_maxretry=${current_maxretry:-3}
-            current_bantime=${current_bantime:-10m}
+            current_bantime=${current_bantime:-60m}
             current_findtime_num=$(printf '%s' "$current_findtime" | sed -E 's/[^0-9].*//')
             current_bantime_num=$(printf '%s' "$current_bantime" | sed -E 's/[^0-9].*//')
             current_findtime_num=${current_findtime_num:-10}
@@ -11315,6 +11315,18 @@ findtime = $findtime
 maxretry = $maxretry_input
 bantime = $bantime
 action = nftables-multiport[name=sshd, port="%(port)s", protocol="%(protocol)s", blocktype=drop]
+EOF2
+            if [ "$backend" = "systemd" ]; then
+                echo 'journalmatch = _SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session' >> /etc/fail2ban/jail.d/99-script-sshd-nftables.local
+            fi
+            cat >> /etc/fail2ban/jail.d/99-script-sshd-nftables.local <<'EOF2'
+bantime.increment = true
+bantime.maxtime = 1w
+EOF2
+            mkdir -p /etc/fail2ban/filter.d
+            cat > /etc/fail2ban/filter.d/sshd.local <<'EOF2'
+[DEFAULT]
+_daemon = sshd(?:-session)?
 EOF2
             if ! fail2ban-client -t >/dev/null 2>&1; then
                 red "Fail2ban 配置检查失败，未重启服务"
