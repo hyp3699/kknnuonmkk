@@ -11265,8 +11265,37 @@ fail2ban_manage() {
                 fi
             fi
             backend="auto"
+            f2b_logpath=""
             if command -v journalctl >/dev/null 2>&1 && python3 -c 'import systemd.journal' >/dev/null 2>&1; then
                 backend="systemd"
+            else
+                for f in /var/log/auth.log /var/log/secure /var/log/messages; do
+                    [ -s "$f" ] && { f2b_logpath="$f"; break; }
+                done
+                if [ -z "$f2b_logpath" ]; then
+                    if command -v apk >/dev/null 2>&1; then
+                        rc-update add syslog boot >/dev/null 2>&1 || true
+                        rc-service syslog start >/dev/null 2>&1 || true
+                    else
+                        if command -v apt-get >/dev/null 2>&1; then
+                            apt-get install -y rsyslog >/dev/null 2>&1 || true
+                        elif command -v dnf >/dev/null 2>&1; then
+                            dnf install -y rsyslog >/dev/null 2>&1 || true
+                        elif command -v yum >/dev/null 2>&1; then
+                            yum install -y rsyslog >/dev/null 2>&1 || true
+                        fi
+                        command -v systemctl >/dev/null 2>&1 && systemctl enable --now rsyslog >/dev/null 2>&1 || true
+                    fi
+                    sleep 1
+                    for f in /var/log/auth.log /var/log/secure /var/log/messages; do
+                        [ -e "$f" ] && { f2b_logpath="$f"; break; }
+                    done
+                fi
+                if [ -z "$f2b_logpath" ]; then
+                    red "未找到 SSH 日志（journald/auth.log/secure/messages），无法配置"
+                    read -r -p "按回车继续..."
+                    continue
+                fi
             fi
             current_findtime=$(grep -hE '^[[:space:]]*findtime[[:space:]]*=' /etc/fail2ban/jail.d/99-script-sshd-nftables.local 2>/dev/null | tail -1 | sed -E 's/.*=[[:space:]]*//' | tr -d ' ')
             current_maxretry=$(grep -hE '^[[:space:]]*maxretry[[:space:]]*=' /etc/fail2ban/jail.d/99-script-sshd-nftables.local 2>/dev/null | tail -1 | sed -E 's/.*=[[:space:]]*//' | tr -d ' ')
@@ -11316,6 +11345,9 @@ maxretry = $maxretry_input
 bantime = $bantime
 action = nftables-multiport[name=sshd, port="%(port)s", protocol="%(protocol)s", blocktype=drop]
 EOF2
+            if [ -n "$f2b_logpath" ]; then
+                echo "logpath = $f2b_logpath" >> /etc/fail2ban/jail.d/99-script-sshd-nftables.local
+            fi
             if [ "$backend" = "systemd" ]; then
                 echo 'journalmatch = _SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session' >> /etc/fail2ban/jail.d/99-script-sshd-nftables.local
             fi
@@ -11326,6 +11358,9 @@ EOF2
             mkdir -p /etc/fail2ban/filter.d
             cat > /etc/fail2ban/filter.d/sshd.local <<'EOF2'
 [DEFAULT]
+_daemon = sshd(?:-session)?
+
+[Definition]
 _daemon = sshd(?:-session)?
 EOF2
             if ! fail2ban-client -t >/dev/null 2>&1; then
