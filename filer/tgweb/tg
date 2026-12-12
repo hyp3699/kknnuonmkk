@@ -17,7 +17,7 @@
 #   tg domain [域名]  绑定/更换域名（不给域名就列出已有证书选一个）
 #   tg uninstall      全部卸载（会提示输入 yes 确认）
 #   tg restart        重启服务
-#   tg update         拉取最新代码并重新构建（已装过的再跑一键安装也能强制更新）
+#   tg update         从 hyp3699/kknnuonmkk 下载最新代码并重新构建
 #   tg help           帮助
 # 改完 api_id / api_hash / 删除后会自动重启服务，不用再手动 docker compose。
 # api_hash 不走网页，只在服务器终端里输入，终端输入时不回显。
@@ -195,54 +195,26 @@ restart_service() {
   echo "服务已重启。"
 }
 
+# 代码只从哈哈仓库 hyp3699/kknnuonmkk 的 filer/tgweb 下载，不用 git，也不连别的仓库。
+# 只覆盖代码文件，.env 和 data/（session）不动。install.sh 和 tg 里各有一份，改一处同步另一处。
+TG_RAW="${TG_RAW:-https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/filer/tgweb}"
+TG_FILES=".env.example .gitignore Dockerfile README.md app.py docker-compose.yml index.html install.sh requirements.txt sw.js tg tg-domain.sh"
+tg_fetch_code() {
+  local dir="$1" tmp f
+  tmp="$(mktemp -d)" || return 1
+  for f in $TG_FILES; do
+    curl -fsSL --connect-timeout 10 --max-time 120 "$TG_RAW/$f?t=$(date +%s)" -o "$tmp/$f" || { echo "下载失败：$f，代码没动。"; rm -rf "$tmp"; return 1; }
+  done
+  mkdir -p "$dir/data"
+  for f in $TG_FILES; do cp -f "$tmp/$f" "$dir/$f"; done
+  chmod +x "$dir/tg" "$dir/tg-domain.sh" "$dir/install.sh" 2>/dev/null
+  rm -rf "$tmp" "$dir/.git"   # 以前 git clone 装的：去掉 .git，以后只从哈哈仓库更新
+}
 do_update() {
-  # 更新：只动 git 跟踪的文件，.env 和 data/ 里的 session 是未跟踪文件，不会被 reset 动到。
-  # 本地改过跟踪文件时先 stash 起来（不带 -u，不动未跟踪文件），更新完如果需要可以用 git stash pop 找回来。
-  if [ ! -d "$APP_DIR/.git" ]; then
-    echo "安装目录 $APP_DIR 不是 git 仓库，没法用 tg update 更新。"
-    echo "请用一键安装重新装一次（已有目录会备份后全新克隆，.env 和 data 会拷回来）。"
-    return 1
-  fi
-  local branch old_sha new_sha stashed=0
-  branch="$(git -C "$APP_DIR" symbolic-ref refs/remotes/origin/HEAD --short 2>/dev/null | sed 's|^origin/||')"
-  if [ -z "$branch" ] || ! git -C "$APP_DIR" rev-parse --verify "origin/$branch" >/dev/null 2>&1; then
-    branch="main"
-  fi
-  old_sha="$(git -C "$APP_DIR" rev-parse --short HEAD 2>/dev/null || echo "?")"
-  echo "当前版本：$old_sha，正在从远端拉取 $branch …"
-  if ! git -C "$APP_DIR" fetch origin; then
-    echo "拉取失败，服务没动，请检查网络后再试。"
-    return 1
-  fi
-  new_sha="$(git -C "$APP_DIR" rev-parse --short "origin/$branch" 2>/dev/null || echo "?")"
-  if [ "$old_sha" = "$new_sha" ]; then
-    echo "已经是最新版（$new_sha），不用更新代码，仍会重新安装脚本并重建服务。"
-  else
-    if [ -n "$(git -C "$APP_DIR" status --porcelain 2>/dev/null | grep -v '^??' || true)" ]; then
-      # stash 成功才算暂存住了：原来是 stash push 后面跟 || true，不管成没成
-      # 都把 stashed 标成 1，万一 stash 真失败了，reset 会把本地改动直接丢掉，
-      # 还谎称“已暂存到 git stash”。现在 stash 失败就直接停，改动一点不动。
-      if git -C "$APP_DIR" stash push -m "tg update backup $old_sha" 2>/dev/null; then
-        stashed=1
-      else
-        echo "本地改动暂存失败，停止更新，改动没有动。"
-        return 1
-      fi
-    fi
-    if ! git -C "$APP_DIR" reset --hard "origin/$branch"; then
-      # reset 失败时把刚暂存的改动弹回来，才是真的“服务没动”，不然工作区
-      # 已经是干净的旧版，用户的改动只剩在 stash 里，还得自己去找。
-      if [ "$stashed" = "1" ]; then
-        git -C "$APP_DIR" stash pop 2>/dev/null || true
-      fi
-      echo "强制更新失败，本地改动已还原，服务没动。"
-      return 1
-    fi
-    echo "已更新：$old_sha -> $new_sha"
-    if [ "$stashed" = "1" ]; then
-      echo "注意：本地改动已暂存到 git stash，在 $APP_DIR 里用 git stash pop 可以找回来。"
-    fi
-  fi
+  # 更新：从哈哈仓库下载最新代码覆盖，.env 和 data/ 里的 session 不动
+  echo "正在从 hyp3699/kknnuonmkk 下载最新代码 …"
+  tg_fetch_code "$APP_DIR" || { echo "更新失败，服务没动，请检查网络后再试。"; return 1; }
+  echo "代码已更新。"
   # 更新 tg/tg-domain 脚本：正在运行的 tg 本身不能用 cp 直接覆盖（会改正在读的文件），
   # 先拷到临时文件再 mv 过去，mv 换 inode，正在运行的旧文件读完这一轮不受影响。
   if [ -f "$APP_DIR/tg" ]; then
@@ -641,7 +613,7 @@ _prompt_backup_config() {
   local _repo _tok
   read -r -p "备份仓库（格式 owner/repo，必须是私有仓库）： " _repo
   if ! [[ "$_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
-    echo "备份仓库格式不对，应该是 owner/repo，例如 hyp3365/tgweb-backup。"
+    echo "备份仓库格式不对，应该是 owner/repo，例如 你的用户名/tgweb-backup。"
     return 1
   fi
   read -r -s -p "GitHub Token（输入时不显示，只给这个备份仓库 Contents 读写权限的细粒度 Token）： " _tok
@@ -851,7 +823,7 @@ show_help() {
   echo "  tg domain [域名]  绑定/更换域名（不给域名就列出已有证书选一个）"
   echo "  tg uninstall    全部卸载（会提示输入 yes 确认）"
   echo "  tg restart      重启服务"
-  echo "  tg update       拉取最新代码并重新构建"
+  echo "  tg update       下载最新代码并重新构建"
   echo "  tg help         帮助"
 }
 

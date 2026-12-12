@@ -1,24 +1,29 @@
 #!/bin/bash
 set -e
 # 一键安装：Debian / Ubuntu，root 运行
-# 用法：bash <(curl -fsSL https://raw.githubusercontent.com/hyp3365/tgweb/main/install.sh)
+# 用法：bash <(curl -fsSL https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/filer/tgweb/install.sh)
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-  echo "用法：bash <(curl -fsSL https://raw.githubusercontent.com/hyp3365/tgweb/main/install.sh)"
-  echo "  已安装过再跑一次就是更新：会拉最新代码并重建，已有 .env 和 data 不会被覆盖。"
-  echo "  加 --force 会跳过 pull，直接强制更新到远端最新版（本地改动会被暂存，见下面）。"
-  echo "  例：bash <(curl -fsSL https://raw.githubusercontent.com/hyp3365/tgweb/main/install.sh) --force"
+  echo "用法：bash <(curl -fsSL https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/filer/tgweb/install.sh)"
+  echo "  已安装过再跑一次就是更新：重新下载最新代码并重建，已有 .env 和 data 不会被覆盖。"
   echo "安装目录：\${TGWEB_DIR:-/root/telegram-stream}，已有 .env 不会被覆盖，改配置用 tg 命令。"
   echo "安装后必须绑定域名或有证书的 IP，不提供 HTTP 访问；证书要先放在 /root/cert/<域名或IP>/ 里，或用 TGWEB_DOMAIN 环境变量指定要绑的域名/IP。"
   exit 0
 fi
-# --force：直接强制更新，不先试 pull。没加时也一样能更新：pull 成功就用 pull，
-# pull 失败（本地改动、分支分叉）时只要能拉到远端就强制更新，不会悄悄用旧代码构建；
-# 只有拉都拉不到（网络问题）时才停下来。
-FORCE_UPDATE=0
-if [ "${1:-}" = "--force" ] || [ "${1:-}" = "-f" ]; then
-  FORCE_UPDATE=1
-fi
-REPO="https://github.com/hyp3365/tgweb.git"
+# 代码只从哈哈仓库 hyp3699/kknnuonmkk 的 filer/tgweb 下载，不用 git，也不连别的仓库。
+# 只覆盖代码文件，.env 和 data/（session）不动。install.sh 和 tg 里各有一份，改一处同步另一处。
+TG_RAW="${TG_RAW:-https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/filer/tgweb}"
+TG_FILES=".env.example .gitignore Dockerfile README.md app.py docker-compose.yml index.html install.sh requirements.txt sw.js tg tg-domain.sh"
+tg_fetch_code() {
+  local dir="$1" tmp f
+  tmp="$(mktemp -d)" || return 1
+  for f in $TG_FILES; do
+    curl -fsSL --connect-timeout 10 --max-time 120 "$TG_RAW/$f?t=$(date +%s)" -o "$tmp/$f" || { echo "下载失败：$f，代码没动。"; rm -rf "$tmp"; return 1; }
+  done
+  mkdir -p "$dir/data"
+  for f in $TG_FILES; do cp -f "$tmp/$f" "$dir/$f"; done
+  chmod +x "$dir/tg" "$dir/tg-domain.sh" "$dir/install.sh" 2>/dev/null
+  rm -rf "$tmp" "$dir/.git"   # 以前 git clone 装的：去掉 .git，以后只从哈哈仓库更新
+}
 DIR="${TGWEB_DIR:-/root/telegram-stream}"
 if [ "$(id -u)" != "0" ]; then
   echo "请用 root 运行。"
@@ -31,67 +36,26 @@ fi
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 # python3：tg 改写 .env、校验密码、随机生成账号密码都要用（docker 镜像里有 python，宿主机上也要有）
-apt-get install -y git curl ca-certificates openssl python3
+apt-get install -y curl ca-certificates openssl python3
 if ! command -v docker >/dev/null 2>&1; then
   curl -fsSL https://get.docker.com | sh
 fi
 docker compose version >/dev/null 2>&1 || { echo "Docker Compose 未装好，请检查 Docker 安装。"; exit 1; }
 
-# 取代码：已有目录且不是 git 仓库时先备份，再全新克隆，并把旧 .env 和 data 拷回来
-if [ -d "$DIR/.git" ]; then
-  # 已安装过再跑就是更新。强制更新只动 git 跟踪的文件，.env 和 data/ 里的 session
-  # 是未跟踪文件，不会被 reset 动到；本地改过跟踪文件时先 stash 起来（不带 -u，
-  # 不动未跟踪文件），更新完如果需要可以在目录里用 git stash pop 找回来。
-  _force_update() {
-    local _branch _old _new _stashed=0
-    _branch="$(git -C "$DIR" symbolic-ref refs/remotes/origin/HEAD --short 2>/dev/null | sed 's|^origin/||')"
-    if [ -z "$_branch" ] || ! git -C "$DIR" rev-parse --verify "origin/$_branch" >/dev/null 2>&1; then
-      _branch="main"
-    fi
-    _old="$(git -C "$DIR" rev-parse --short HEAD 2>/dev/null || echo "?")"
-    if ! git -C "$DIR" fetch origin; then
-      echo "拉取远端失败，已停止安装，没有用旧代码继续构建，请检查网络后再试。"
-      exit 1
-    fi
-    _new="$(git -C "$DIR" rev-parse --short "origin/$_branch" 2>/dev/null || echo "?")"
-    if [ "$_old" = "$_new" ]; then
-      echo "已经是最新版（$_new）。"
-      return 0
-    fi
-    if [ -n "$(git -C "$DIR" status --porcelain 2>/dev/null | grep -v '^??' || true)" ]; then
-      # 和 tg update 一样的道理：stash 成功才算暂存住了，失败就直接停，
-      # 不能先谎称已暂存再 reset 把改动丢掉。
-      if git -C "$DIR" stash push -m "install force-update backup $_old" 2>/dev/null; then
-        _stashed=1
-        echo "注意：本地改动已暂存到 git stash，在 $DIR 里用 git stash pop 可以找回来。"
-      else
-        echo "本地改动暂存失败，已停止安装，改动没有动。"
-        exit 1
-      fi
-    fi
-    git -C "$DIR" reset --hard "origin/$_branch" || {
-      if [ "$_stashed" = "1" ]; then git -C "$DIR" stash pop 2>/dev/null || true; fi
-      echo "强制更新失败，已停止安装，本地改动已还原。"
-      exit 1
-    }
-    echo "已强制更新：$_old -> $_new"
-  }
-  if [ "$FORCE_UPDATE" = "1" ]; then
-    echo "已加 --force，直接强制更新到远端最新版。"
-    _force_update
-  elif ! (cd "$DIR" && git pull --ff-only); then
-    echo "git pull 没法快进（本地有改动或分支分叉），改走强制更新，不会悄悄用旧代码构建。"
-    _force_update
-  fi
+# 取代码：已安装过（有 docker-compose.yml）再跑就是更新，直接覆盖代码文件，.env 和 data 不动；
+# 目录里有别的东西但不像 tgweb 时先备份，再下载，并把旧 .env 和 data 拷回来
+if [ -f "$DIR/docker-compose.yml" ]; then
+  tg_fetch_code "$DIR" || { echo "下载失败，已停止，没有用旧代码继续构建，请检查网络后再试。"; exit 1; }
+  echo "代码已更新到最新。"
 elif [ -d "$DIR" ] && [ -n "$(ls -A "$DIR" 2>/dev/null)" ]; then
   BACKUP="${DIR}.bak.$(date +%Y%m%d%H%M%S)"
   mv "$DIR" "$BACKUP"
-  git clone "$REPO" "$DIR"
+  tg_fetch_code "$DIR" || exit 1
   [ -f "$BACKUP/.env" ] && cp "$BACKUP/.env" "$DIR/.env"
   [ -d "$BACKUP/data" ] && mkdir -p "$DIR/data" && cp -r "$BACKUP/data/." "$DIR/data/" 2>/dev/null || true
   echo "旧目录已备份到 $BACKUP"
 else
-  git clone "$REPO" "$DIR"
+  tg_fetch_code "$DIR" || exit 1
 fi
 
 # 装 tg 快捷命令和域名工具
