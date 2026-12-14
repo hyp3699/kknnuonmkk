@@ -14607,6 +14607,39 @@ fanout_show_addr() {
     echo
 }
 
+# 在网页终端里重启终端所在的服务会把 shell 一起杀掉：判断当前是不是在 $1 的终端里
+fanout_in_term() {
+    [ -n "${FANOUT_TERM:-}" ] || return 1
+    if [ -n "${FANOUT_TERM_UNIT:-}" ]; then
+        [ "$FANOUT_TERM_UNIT" = "$1" ]
+        return
+    fi
+    grep -qE "/$1\.service(/|$)" "/proc/$$/cgroup" 2>/dev/null
+}
+
+# 3 秒后在服务外执行：$1 systemd 下的 sh 命令，$2 OpenRC 下的 sh 命令
+fanout_defer_cmd() {
+    local c
+    if fanout_is_systemd; then
+        c="$1"
+        if command -v systemd-run >/dev/null 2>&1 &&
+            systemd-run --quiet --unit "fanout-restart-$$-${RANDOM}" --on-active=3 /bin/sh -c "$c" >/dev/null 2>&1; then
+            return 0
+        fi
+        c="sleep 3; ${c//systemctl /systemctl --no-block }"
+    elif command -v rc-service >/dev/null 2>&1; then
+        c="sleep 3; $2"
+    else
+        return 1
+    fi
+    if command -v setsid >/dev/null 2>&1; then
+        setsid nohup sh -c "$c" >/dev/null 2>&1 </dev/null &
+    else
+        nohup sh -c "$c" >/dev/null 2>&1 </dev/null &
+    fi
+    return 0
+}
+
 # 服务控制：systemd / OpenRC 各一套
 # 失败时保留服务管理器的错误信息（不再全重定向到 /dev/null），调用方检查返回值。
 fanout_svc_start() {
@@ -14647,6 +14680,12 @@ fanout_svc_stop() {
 
 fanout_svc_restart() {
     local out rc
+    if fanout_in_term "$FANOUT_UNIT" && fanout_running &&
+        fanout_defer_cmd "systemctl restart $FANOUT_UNIT" "rc-service $FANOUT_UNIT restart"; then
+        FANOUT_SVC_DEFERRED=1
+        yellow "3 秒后重启面板，终端会断开后自动重连"
+        return 0
+    fi
     if fanout_is_systemd; then
         out=$(systemctl restart "$FANOUT_UNIT" 2>&1)
         rc=$?
@@ -14685,6 +14724,7 @@ fanout_port_listening() {
 # 程序刚写完口令就崩溃（崩溃重启循环）时会被误报成「已开启」。超时由调用方摊日志。
 fanout_wait_ready() {
     local i pw bp
+    [ -n "${FANOUT_SVC_DEFERRED:-}" ] && return 0
     for i in $(seq 1 "$FANOUT_WAIT_TRIES"); do
         if fanout_running; then
             pw=$(fanout_password)
@@ -15296,6 +15336,12 @@ fanout_update() {
         rm -rf "$tmp"
         return 1
     fi
+    # 在面板自己的网页终端里：停服务会把这个 shell 一起杀掉、面板就停在半路。
+    # 改为在跑着的时候原子替换二进制，迁完端口再 3 秒后重启面板（和被控）
+    if fanout_in_term "$FANOUT_UNIT" && fanout_running; then
+        _fanout_update_in_term "$tmp"
+        return
+    fi
     # 停旧进程并确认已退出，再覆盖二进制（P1-14）
     fanout_svc_stop || yellow "停止旧面板服务时报错，下面确认进程是否已退出"
     local _i
@@ -15367,6 +15413,48 @@ fanout_update() {
     green "已更新到 $(fanout_version)"
     fanout_agent_restart_if_installed
     fanout_show_addr
+}
+
+_fanout_update_in_term() {
+    local tmp="$1" unit unit_port c r
+    if ! install -m 755 "$tmp/fanout" "$FANOUT_BIN.new" || ! mv -f "$FANOUT_BIN.new" "$FANOUT_BIN"; then
+        rm -f "$FANOUT_BIN.new"
+        rm -rf "$tmp"
+        red "安装新二进制失败，未改动"
+        return 1
+    fi
+    rm -rf "$tmp"
+    unit=$(fanout_unit_file)
+    unit_port=$(grep -oE '\-web [0-9]+' "$unit" 2>/dev/null | grep -oE '[0-9]+' | head -1)
+    if [ -n "$unit_port" ]; then
+        if fanout_set_settings_port "$unit_port" && sed -i "s/-web ${unit_port} //" "$unit" 2>/dev/null; then
+            fanout_svc_daemon_reload
+            echo "  已把端口 ${unit_port} 迁移到 settings.json"
+        else
+            red "端口迁移失败，正在恢复旧版本..."
+            install -m 755 "$FANOUT_BIN.bak" "$FANOUT_BIN.new" && mv -f "$FANOUT_BIN.new" "$FANOUT_BIN"
+            return 1
+        fi
+    fi
+    rm -f "$FANOUT_OLD_MENU"
+    green "已更新到 $(fanout_version)"
+    # 被控菜单里顺带更新：等菜单这一项跑完再重启面板
+    if [ -n "${FANOUT_AGENT_SKIP_RESTART:-}" ]; then
+        FANOUT_PANEL_PENDING=1
+        return 0
+    fi
+    c="systemctl restart $FANOUT_UNIT"
+    r="rc-service $FANOUT_UNIT restart"
+    if fanout_agent_installed && fanout_agent_running; then
+        c="$c; systemctl try-restart $FANOUT_AGENT_UNIT"
+        r="$r; rc-service $FANOUT_AGENT_UNIT restart"
+    fi
+    if ! fanout_defer_cmd "$c" "$r"; then
+        red "安排重启失败，手动重启 ${FANOUT_UNIT}"
+        return 1
+    fi
+    FANOUT_SVC_DEFERRED=1
+    yellow "3 秒后重启面板，终端会断开后自动重连"
 }
 
 # ── 彻底卸载：程序、数据、Go 全删 ──────────────────────
@@ -15541,7 +15629,13 @@ fanout_agent_svc() {
         case "$1" in
             start)   out=$(systemctl enable --now "$FANOUT_AGENT_UNIT" 2>&1) || rc=$? ;;
             stop)    out=$(systemctl disable --now "$FANOUT_AGENT_UNIT" 2>&1) || rc=$? ;;
-            restart) out=$(systemctl restart "$FANOUT_AGENT_UNIT" 2>&1) || rc=$? ;;
+            restart)
+                if fanout_in_term "$FANOUT_AGENT_UNIT" && fanout_agent_running &&
+                    fanout_defer_cmd "systemctl restart $FANOUT_AGENT_UNIT" ""; then
+                    yellow "3 秒后重启被控，终端会断开后自动重连"
+                    return 0
+                fi
+                out=$(systemctl restart "$FANOUT_AGENT_UNIT" 2>&1) || rc=$? ;;
         esac
     elif command -v rc-service >/dev/null 2>&1; then
         case "$1" in
@@ -15551,7 +15645,13 @@ fanout_agent_svc() {
             stop)
                 out=$(rc-service "$FANOUT_AGENT_UNIT" stop 2>&1) || rc=$?
                 rc-update del "$FANOUT_AGENT_UNIT" default >/dev/null 2>&1 ;;
-            restart) out=$(rc-service "$FANOUT_AGENT_UNIT" restart 2>&1) || rc=$? ;;
+            restart)
+                if fanout_in_term "$FANOUT_AGENT_UNIT" && fanout_agent_running &&
+                    fanout_defer_cmd "" "rc-service $FANOUT_AGENT_UNIT restart"; then
+                    yellow "3 秒后重启被控，终端会断开后自动重连"
+                    return 0
+                fi
+                out=$(rc-service "$FANOUT_AGENT_UNIT" restart 2>&1) || rc=$? ;;
         esac
     else
         red "没有 systemd / OpenRC"
@@ -15704,7 +15804,13 @@ INITEOF
 
 # 面板更新/重装换了二进制后，在跑的被控进程一起重启
 fanout_agent_restart_if_installed() {
+    # 被控菜单里装 / 更新：最后统一重启，这里不提前重启
+    [ -n "${FANOUT_AGENT_SKIP_RESTART:-}" ] && return 0
     fanout_agent_installed && fanout_agent_running || return 0
+    if fanout_in_term "$FANOUT_AGENT_UNIT"; then
+        fanout_agent_svc restart
+        return 0
+    fi
     fanout_agent_svc restart >/dev/null && green "被控服务已重启"
 }
 
@@ -15724,7 +15830,7 @@ fanout_agent_ensure_bin() {
             return 0
         fi
         if [ -f "$(fanout_unit_file)" ]; then
-            fanout_update
+            FANOUT_AGENT_SKIP_RESTART=1 fanout_update
             return
         fi
     fi
@@ -15743,6 +15849,18 @@ fanout_agent_ensure_bin() {
     rm -rf "$tmp"
     hash -r 2>/dev/null || true
     green "fanout $(fanout_version)"
+}
+
+# 被控菜单一项跑完后补上推迟的面板重启（面板网页终端里更新了二进制）
+fanout_panel_pending_flush() {
+    [ -n "${FANOUT_PANEL_PENDING:-}" ] || return 0
+    FANOUT_PANEL_PENDING=
+    if fanout_defer_cmd "systemctl restart $FANOUT_UNIT" "rc-service $FANOUT_UNIT restart"; then
+        FANOUT_SVC_DEFERRED=1
+        yellow "3 秒后重启面板，终端会断开后自动重连"
+    else
+        red "安排重启失败，手动重启 ${FANOUT_UNIT}"
+    fi
 }
 
 fanout_agent_show_info() {
@@ -15782,7 +15900,7 @@ fanout_agent_install() {
         return 1
     fi
     if [ "$(fanout_agent_port)" != "$port" ]; then
-        if ! out=$("$FANOUT_BIN" agent set-port "$port" 2>&1); then
+        if ! out=$(FANOUT_AGENT_NORESTART=1 "$FANOUT_BIN" agent set-port "$port" 2>&1); then
             red "设置端口失败：${out}"
             return 1
         fi
@@ -15809,7 +15927,7 @@ fanout_agent_change_port() {
     fanout_agent_ask_port "$(fanout_agent_rand_port)" "$old"
     port="$FANOUT_AGENT_NEWPORT"
     [ "$port" = "$old" ] && { yellow "端口未变"; return 0; }
-    if ! out=$("$FANOUT_BIN" agent set-port "$port" 2>&1); then
+    if ! out=$(FANOUT_AGENT_NORESTART=1 "$FANOUT_BIN" agent set-port "$port" 2>&1); then
         red "修改失败：${out}"
         return 1
     fi
@@ -15944,12 +16062,12 @@ fanout_agent_menu() {
         echo
         read -rp "请选择: " choice
         case "$choice" in
-            1) fanout_agent_install; read -rp "按回车返回..." _ ;;
+            1) fanout_agent_install; fanout_panel_pending_flush; read -rp "按回车返回..." _ ;;
             2) fanout_agent_show_info; read -rp "按回车返回..." _ ;;
             3) fanout_agent_change_port; read -rp "按回车返回..." _ ;;
             4) fanout_agent_reset; read -rp "按回车返回..." _ ;;
             5) fanout_agent_toggle_terminal; read -rp "按回车返回..." _ ;;
-            6) fanout_agent_join; read -rp "按回车返回..." _ ;;
+            6) fanout_agent_join; fanout_panel_pending_flush; read -rp "按回车返回..." _ ;;
             7) fanout_agent_toggle_run; read -rp "按回车返回..." _ ;;
             8) fanout_agent_uninstall; read -rp "按回车返回..." _ ;;
             0) return ;;
