@@ -15610,10 +15610,11 @@ fanout_agent_status_line() {
         echo "状态：未安装"
         return
     fi
-    local st pr
+    local st pr rv
     fanout_agent_running && st="运行中" || st="未运行"
     fanout_agent_paired && pr="已配对" || pr="未配对"
-    echo "状态：${st}    端口：$(fanout_agent_port)    ${pr}"
+    rv=$(fanout_agent_status_raw | grep -E '^反向' | head -1 | awk '{print $2}')
+    echo "状态：${st}    端口：$(fanout_agent_port)    ${pr}${rv:+    反向：${rv}}"
 }
 
 fanout_agent_rand_port() {
@@ -15861,6 +15862,36 @@ fanout_agent_toggle_terminal() {
     green "网页终端：$(fanout_agent_terminal_text)"
 }
 
+# 反向连接：粘贴主面板「添加 VPS → 反向」生成的整条命令（或其中的加入串）
+fanout_agent_join() {
+    local s j out port
+    read -rp "粘贴命令: " s
+    j=$(printf '%s' "$s" | grep -oE 'fanout-join:[A-Za-z0-9_-]+' | head -1)
+    [ -n "$j" ] || { red "没有加入串"; return 1; }
+    fanout_agent_ensure_bin || return 1
+    if ! fanout_agent_installed; then
+        port=$(fanout_agent_rand_port)
+        if ! out=$("$FANOUT_BIN" agent init --port "$port" 2>&1); then
+            red "初始化失败：${out}"
+            return 1
+        fi
+        echo "$port" > "$FANOUT_AGENT_PORT_FILE" 2>/dev/null
+        fanout_agent_write_unit
+    fi
+    if ! fanout_agent_running; then
+        fanout_agent_svc start || return 1
+        fanout_agent_wait_running || return 1
+    fi
+    if ! out=$("$FANOUT_BIN" agent join "$j" 2>&1); then
+        red "加入失败：${out}"
+        return 1
+    fi
+    case "$out" in
+        *已连接*) green "$out" ;;
+        *) yellow "$out" ;;
+    esac
+}
+
 fanout_agent_toggle_run() {
     fanout_agent_installed || { yellow "被控模式未安装"; return 1; }
     if fanout_agent_running; then
@@ -15905,8 +15936,9 @@ fanout_agent_menu() {
         skyblue "3. 修改端口"
         skyblue "4. 重置配对"
         skyblue "5. 网页终端 开/关"
-        skyblue "6. 停止/启动"
-        red     "7. 卸载被控"
+        skyblue "6. 反向连接（粘贴命令）"
+        skyblue "7. 停止/启动"
+        red     "8. 卸载被控"
         echo
         green "0. 返回"
         echo
@@ -15917,8 +15949,9 @@ fanout_agent_menu() {
             3) fanout_agent_change_port; read -rp "按回车返回..." _ ;;
             4) fanout_agent_reset; read -rp "按回车返回..." _ ;;
             5) fanout_agent_toggle_terminal; read -rp "按回车返回..." _ ;;
-            6) fanout_agent_toggle_run; read -rp "按回车返回..." _ ;;
-            7) fanout_agent_uninstall; read -rp "按回车返回..." _ ;;
+            6) fanout_agent_join; read -rp "按回车返回..." _ ;;
+            7) fanout_agent_toggle_run; read -rp "按回车返回..." _ ;;
+            8) fanout_agent_uninstall; read -rp "按回车返回..." _ ;;
             0) return ;;
             '') continue ;;
             *) red "无效选项"; sleep 1 ;;
