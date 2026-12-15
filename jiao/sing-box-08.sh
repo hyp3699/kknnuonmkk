@@ -10970,13 +10970,84 @@ PY
 
 
 #更新脚本
+# 脚本下载地址：默认 kknnuonmkk；面板「常用命令 → 更新脚本」可改，update-all --url 传进来后
+# 记在 ${work_dir}/sb_url，菜单里的「更新脚本」也用它。流量统计等同目录脚本跟着同一目录走。
+SB_DEFAULT_URL="https://raw.githubusercontent.com/hyp3699/kknnuonmkk/refs/heads/main/jiao/sing-box-08.sh"
+SB_DEFAULT_DIR="https://raw.githubusercontent.com/hyp3699/kknnuonmkk/refs/heads/main/jiao"
+SB_URL_FILE="${SB_URL_FILE:-${work_dir}/sb_url}"
+
+# 只收一行 https 地址，不含空白、引号、$ ; & | < > ( ) ` \ 等 shell 字符
+sb_url_valid() {
+    local re='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~%/+=,@:-]*)?(\?[A-Za-z0-9._~%/+=,@:-]*)?$'
+    [ "${#1}" -le 500 ] && [[ "$1" =~ $re ]]
+}
+
+sb_url_is_default() {
+    case "$1" in
+        ""|"$SB_DEFAULT_URL"|"https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/jiao/sing-box-08.sh") return 0 ;;
+    esac
+    return 1
+}
+
+sb_script_url() {
+    local u=""
+    [ -f "$SB_URL_FILE" ] && u=$(head -n 1 "$SB_URL_FILE" 2>/dev/null | tr -d '[:space:]')
+    if [ -n "$u" ] && sb_url_valid "$u"; then echo "$u"; else echo "$SB_DEFAULT_URL"; fi
+}
+
+# 同目录下的另一个脚本：主脚本地址以 /sing-box-08.sh 结尾才跟着走，否则用默认目录
+sb_sibling_url() {
+    local u="$1" name="$2" b
+    b="${u%%\?*}"
+    if [ "${b##*/}" = "sing-box-08.sh" ] && ! sb_url_is_default "$u"; then
+        echo "${b%/*}/${name}"
+    else
+        echo "${SB_DEFAULT_DIR}/${name}"
+    fi
+}
+
+# 流量统计脚本：先备份、下载到 .tmp、bash -n 校验，变了才换并 --init；--init 失败恢复旧版。
+# $1 下载地址  $2=1 时没装就不装。返回 0 已更新 / 2 已是最新 / 1 失败（旧版保留）/ 3 未安装
+sb_update_traffic_script() {
+    local url="$1" only_installed="${2:-0}" f="/etc/sing-box/sing-box-name.sh"
+    local bak="${f}.bak"
+    if [ "$only_installed" = 1 ] && [ ! -f "$f" ]; then
+        return 3
+    fi
+    [ -f "$f" ] && cp -f "$f" "$bak" 2>/dev/null
+    if ! verified_download "$url" "${f}.tmp" ""; then
+        rm -f "${f}.tmp"
+        SB_TRAFFIC_ERR="下载失败"
+        return 1
+    fi
+    if ! bash -n "${f}.tmp"; then
+        rm -f "${f}.tmp"
+        SB_TRAFFIC_ERR="语法校验未通过"
+        return 1
+    fi
+    if [ -f "$f" ] && cmp -s "${f}.tmp" "$f"; then
+        rm -f "${f}.tmp"
+        return 2
+    fi
+    mv -f "${f}.tmp" "$f"
+    chmod 700 "$f"
+    # 同步更新流量统计服务本身（singbox_traffic.py），否则修复不会生效
+    if bash "$f" --init >/dev/null 2>&1 </dev/null; then
+        return 0
+    fi
+    [ -f "$bak" ] && mv -f "$bak" "$f"
+    chmod 700 "$f" 2>/dev/null
+    SB_TRAFFIC_ERR="--init 失败，已恢复旧版本"
+    return 1
+}
+
 update_script() {
-    local remote_url="https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/jiao/sing-box-08.sh"
+    local remote_url
+    remote_url=$(sb_script_url)
     local local_file="$work_dir/sb.sh"
-    local traffic_url="https://raw.githubusercontent.com/hyp3699/kknnuonmkk/refs/heads/main/jiao/sing-box-name.sh"
-    local traffic_file="/etc/sing-box/sing-box-name.sh"
+    local traffic_url
+    traffic_url=$(sb_sibling_url "$remote_url" "sing-box-name.sh")
     local new_file="${local_file}.new"
-    local traffic_bak="${traffic_file}.bak"
     if [ -f "$local_file" ]; then
         cp -f "$local_file" "${local_file}.bak" 2>/dev/null
     fi
@@ -11010,37 +11081,306 @@ update_script() {
         chmod +x "$local_file" 2>/dev/null
         return 1
     fi
-    # 流量脚本同理：先备份、下载到 .tmp、bash -n 校验；--init 失败
-    # 不再 || true 忽略，恢复备份的旧版并报错。
-    [ -f "$traffic_file" ] && cp -f "$traffic_file" "$traffic_bak" 2>/dev/null
-    if verified_download "$traffic_url" "${traffic_file}.tmp" ""; then
-        if bash -n "${traffic_file}.tmp"; then
-            if [ -f "$traffic_file" ] && cmp -s "${traffic_file}.tmp" "$traffic_file"; then
-                rm -f "${traffic_file}.tmp"
-                yellow "流量统计脚本已是最新版本"
-            else
-                mv -f "${traffic_file}.tmp" "$traffic_file"
-                chmod 700 "$traffic_file"
-                # 同步更新流量统计服务本身（singbox_traffic.py），否则修复不会生效
-                if bash "$traffic_file" --init >/dev/null 2>&1; then
-                    green "流量统计脚本已更新"
-                else
-                    red "流量统计脚本 --init 失败，已恢复旧版本"
-                    [ -f "$traffic_bak" ] && mv -f "$traffic_bak" "$traffic_file"
-                    chmod 700 "$traffic_file" 2>/dev/null
-                fi
-            fi
-        else
-            rm -f "${traffic_file}.tmp"
-            yellow "流量统计脚本语法校验未通过，保留旧版本"
-        fi
-    else
-        rm -f "${traffic_file}.tmp"
-        yellow "流量统计脚本更新失败，保留旧版本"
-    fi
+    sb_update_traffic_script "$traffic_url" 0
+    case $? in
+        0) green "流量统计脚本已更新" ;;
+        2) yellow "流量统计脚本已是最新版本" ;;
+        *) case "$SB_TRAFFIC_ERR" in
+               下载失败) yellow "流量统计脚本更新失败，保留旧版本" ;;
+               语法*) yellow "流量统计脚本语法校验未通过，保留旧版本" ;;
+               *) red "流量统计脚本 --init 失败，已恢复旧版本" ;;
+           esac ;;
+    esac
     green "\n脚本已更新！"
     sleep 1
     exec bash "$local_file"
+}
+
+# ══════════════ 一键更新全部（sb update-all [--url 地址]） ══════════════
+# 面板网页终端「常用命令 → 更新脚本」用：不问任何问题。先下新主脚本，再 exec 新脚本做其余各项
+#（新逻辑生效）：流量统计脚本、内嵌的辅助脚本（订阅服务、CDN、限速同步、隧道守护、VPS 流量）、
+# 网页分流、fanout 面板 / 被控。不升级 sing-box 内核。
+# 面板 / 被控只换二进制（原子替换），最后统一重启一次：在面板 / 被控自己的网页终端里 3 秒后
+# 在服务外重启（终端会自动重连），SSH 里直接重启并确认就绪。
+_sb_ua_line() { echo -e "  $*"; }
+
+# 从脚本文件里取一段 <<'TERM' 引号 here-doc 的原文：$1 文件 $2 开始行（整行，去首尾空白后比较）$3 结束标记
+_sb_ua_heredoc() {
+    awk -v s="$2" -v t="$3" '
+        f && $0 == t { exit }
+        f { print; next }
+        { l = $0; gsub(/^[ \t]+|[ \t]+$/, "", l); if (l == s) f = 1 }
+    ' "$1"
+}
+
+# 内嵌辅助脚本：装了（目标文件在）才刷新，内容变了才换。$1 名称 $2 目标 $3 新内容文件 $4 权限 $5 变了要重启的服务
+_sb_ua_refresh() {
+    local name="$1" dest="$2" src="$3" mode="$4" unit="${5:-}"
+    [ -f "$dest" ] || return 0
+    [ -s "$src" ] || { SB_UA_HELP_FAIL+="${name} "; return 0; }
+    cmp -s "$src" "$dest" && return 0
+    if install -m "$mode" "$src" "${dest}.ua.$$" && mv -f "${dest}.ua.$$" "$dest"; then
+        SB_UA_HELP_OK+="${name} "
+        if [ -n "$unit" ] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$unit" 2>/dev/null; then
+            systemctl restart "$unit" >/dev/null 2>&1 || SB_UA_HELP_FAIL+="${name}重启 "
+        fi
+    else
+        rm -f "${dest}.ua.$$"
+        SB_UA_HELP_FAIL+="${name} "
+    fi
+}
+
+_sb_ua_helpers() {
+    local self="$1" t
+    t=$(mktemp -d) || return 0
+    SB_UA_HELP_OK="" SB_UA_HELP_FAIL=""
+    _sb_ua_heredoc "$self" 'cat > "$SUB_SERVICE" <<'"'"'PY_EOF'"'" 'PY_EOF' > "$t/sub"
+    _sb_ua_refresh "订阅服务" /usr/local/bin/sing-box-subscription.py "$t/sub" 755 sing-box-subscription
+    _sb_ua_heredoc "$self" 'cat > "$CDN_UPDATE_SCRIPT" <<'"'"'EOF'"'" 'EOF' > "$t/cdn"
+    _sb_ua_refresh "CDN更新" "$CDN_UPDATE_SCRIPT" "$t/cdn" 755
+    _sb_ua_heredoc "$self" 'cat > "$SPEED_SYNC_PY" <<'"'"'SPEEDPY'"'" 'SPEEDPY' > "$t/speed"
+    _sb_ua_refresh "限速同步" "$SPEED_SYNC_PY" "$t/speed" 700
+    _sb_ua_heredoc "$self" 'cat > "$QT_WATCHDOG" <<'"'"'WD'"'" 'WD' > "$t/wd"
+    [ -s "$t/wd" ] && sed -i "s#^QT_DIR=.*#QT_DIR=\"${QT_DIR}\"#" "$t/wd"
+    _sb_ua_refresh "隧道守护" "$QT_WATCHDOG" "$t/wd" 755
+    _sb_ua_heredoc "$self" 'cat > /usr/local/bin/vps-traffic-stat <<'"'"'EOF'"'" 'EOF' > "$t/vps"
+    _sb_ua_refresh "VPS流量" /usr/local/bin/vps-traffic-stat "$t/vps" 700
+    rm -rf "$t"
+    if [ -n "$SB_UA_HELP_FAIL" ]; then
+        _sb_ua_line "辅助脚本 ✗ ${SB_UA_HELP_FAIL% }${SB_UA_HELP_OK:+（已更新 ${SB_UA_HELP_OK% }）}"
+    elif [ -n "$SB_UA_HELP_OK" ]; then
+        _sb_ua_line "辅助脚本 ✓ ${SB_UA_HELP_OK% }"
+    else
+        _sb_ua_line "辅助脚本 已是最新"
+    fi
+}
+
+# 网页分流（singbox_web.py，nohup 起的进程）：装了才更新，变了且在跑就重启它
+_sb_ua_web() {
+    local f="/etc/sing-box/singbox_web.py" url p pids="" c
+    if [ ! -f "$f" ]; then
+        _sb_ua_line "网页分流 未安装"
+        return 0
+    fi
+    url=$(sb_sibling_url "$1" "singbox_web.py")
+    if ! verified_download "$url" "${f}.ua" "import"; then
+        rm -f "${f}.ua"
+        _sb_ua_line "网页分流 ✗ 下载失败"
+        return 0
+    fi
+    if cmp -s "${f}.ua" "$f"; then
+        rm -f "${f}.ua"
+        _sb_ua_line "网页分流 已是最新"
+        return 0
+    fi
+    mv -f "${f}.ua" "$f"
+    for p in /proc/[0-9]*; do
+        c=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
+        case "$c" in
+            *python*" $f"*) pids+=" ${p#/proc/}" ;;
+        esac
+    done
+    if [ -n "$pids" ]; then
+        kill $pids 2>/dev/null
+        sleep 1
+        nohup python3 "$f" >/dev/null 2>&1 </dev/null &
+        _sb_ua_line "网页分流 ✓ 已重启"
+    else
+        _sb_ua_line "网页分流 ✓"
+    fi
+}
+
+# fanout 面板 / 被控：同一个二进制，只换文件不重启，记下要重启的服务
+_sb_ua_fanout() {
+    local has_panel=0 has_agent=0 goarch tag cur new tmp out unit unit_port
+    SB_UA_RS_PANEL="" SB_UA_RS_AGENT=""
+    [ -x "$FANOUT_BIN" ] && [ -f "$(fanout_unit_file)" ] && has_panel=1
+    [ -x "$FANOUT_BIN" ] && fanout_agent_installed && has_agent=1
+    if [ "$has_panel" = 0 ] && [ "$has_agent" = 0 ]; then
+        _sb_ua_line "面板 未安装"
+        _sb_ua_line "被控 未安装"
+        return 0
+    fi
+    _sb_ua_fanout_line() {
+        [ "$has_panel" = 1 ] && _sb_ua_line "面板 $1" || _sb_ua_line "面板 未安装"
+        [ "$has_agent" = 1 ] && _sb_ua_line "被控 $1" || _sb_ua_line "被控 未安装"
+    }
+    goarch=$(_fanout_goarch 2>/dev/null) || { _sb_ua_fanout_line "✗ 不支持的架构"; return 0; }
+    cur=$(fanout_version)
+    tag=$(_fanout_latest_tag)
+    if [ -z "$tag" ]; then
+        _sb_ua_fanout_line "✗ 获取最新版本失败（仍是 ${cur}）"
+        return 0
+    fi
+    if [ "${cur#v}" = "${tag#v}" ]; then
+        _sb_ua_fanout_line "${cur} 已是最新"
+        return 0
+    fi
+    tmp=$(mktemp -d) || return 0
+    if ! out=$(_fanout_fetch_pkg "$tag" "$goarch" "$tmp" 2>&1); then
+        rm -rf "$tmp"
+        _sb_ua_fanout_line "✗ $(echo "$out" | sed 's/\x1b\[[0-9;]*m//g' | tail -n 1)（仍是 ${cur}）"
+        return 0
+    fi
+    cp -f "$FANOUT_BIN" "$FANOUT_BIN.bak" 2>/dev/null
+    # 跑着的时候原子替换：mv 换掉目录项，在跑的进程不受影响，重启后才用新版
+    if ! install -m 755 "$tmp/fanout" "$FANOUT_BIN.new" || ! mv -f "$FANOUT_BIN.new" "$FANOUT_BIN"; then
+        rm -f "$FANOUT_BIN.new"
+        rm -rf "$tmp"
+        _sb_ua_fanout_line "✗ 安装新二进制失败（仍是 ${cur}）"
+        return 0
+    fi
+    rm -rf "$tmp"
+    if [ "$has_panel" = 1 ]; then
+        # 老版本把端口写在 unit 的 -web 里，搬进 settings.json 再摘掉
+        unit=$(fanout_unit_file)
+        unit_port=$(grep -oE '\-web [0-9]+' "$unit" 2>/dev/null | grep -oE '[0-9]+' | head -1)
+        if [ -n "$unit_port" ]; then
+            if fanout_set_settings_port "$unit_port" >/dev/null 2>&1 && sed -i "s/-web ${unit_port} //" "$unit" 2>/dev/null; then
+                fanout_svc_daemon_reload
+            else
+                install -m 755 "$FANOUT_BIN.bak" "$FANOUT_BIN.new" && mv -f "$FANOUT_BIN.new" "$FANOUT_BIN"
+                _sb_ua_fanout_line "✗ 端口迁移失败，已恢复 ${cur}"
+                return 0
+            fi
+        fi
+        rm -f "$FANOUT_OLD_MENU"
+    fi
+    hash -r 2>/dev/null || true
+    new=$(fanout_version)
+    if [ "$has_panel" = 1 ]; then
+        if fanout_running; then SB_UA_RS_PANEL=1; _sb_ua_line "面板 ${new} ✓"
+        else _sb_ua_line "面板 ${new} ✓（未运行，不重启）"; fi
+    else
+        _sb_ua_line "面板 未安装"
+    fi
+    if [ "$has_agent" = 1 ]; then
+        if fanout_agent_running; then SB_UA_RS_AGENT=1; _sb_ua_line "被控 ${new} ✓"
+        else _sb_ua_line "被控 ${new} ✓（未运行，不重启）"; fi
+    else
+        _sb_ua_line "被控 未安装"
+    fi
+}
+
+# 当前 shell 是不是在面板 / 被控的网页终端里（sudo 会丢环境变量，再按 cgroup 认一遍）
+_sb_ua_in_term() {
+    fanout_in_term "$FANOUT_UNIT" && return 0
+    fanout_in_term "$FANOUT_AGENT_UNIT" && return 0
+    grep -qE "/(${FANOUT_UNIT}|${FANOUT_AGENT_UNIT})\.service(/|$)" "/proc/$$/cgroup" 2>/dev/null
+}
+
+# 最后统一重启一次面板 / 被控
+_sb_ua_restart() {
+    [ -n "$SB_UA_RS_PANEL$SB_UA_RS_AGENT" ] || return 0
+    local c="" r="" what
+    if [ -n "$SB_UA_RS_PANEL" ] && [ -n "$SB_UA_RS_AGENT" ]; then what="面板和被控"
+    elif [ -n "$SB_UA_RS_PANEL" ]; then what="面板"
+    else what="被控"; fi
+    if _sb_ua_in_term; then
+        if [ -n "$SB_UA_RS_PANEL" ]; then
+            c="systemctl restart $FANOUT_UNIT"; r="rc-service $FANOUT_UNIT restart"
+        fi
+        if [ -n "$SB_UA_RS_AGENT" ]; then
+            c="${c:+$c; }systemctl restart $FANOUT_AGENT_UNIT"; r="${r:+$r; }rc-service $FANOUT_AGENT_UNIT restart"
+        fi
+        if fanout_defer_cmd "$c" "$r"; then
+            FANOUT_SVC_DEFERRED=1
+            echo
+            yellow "3 秒后重启${what}，终端会自动重连"
+            return 0
+        fi
+        red "安排重启失败，请手动重启 ${what}"
+        return 1
+    fi
+    if [ -n "$SB_UA_RS_PANEL" ]; then
+        if fanout_svc_restart >/dev/null 2>&1 && fanout_wait_ready; then
+            _sb_ua_line "面板 已重启"
+        else
+            _sb_ua_line "面板 ✗ 新版未就绪，恢复旧版本"
+            FANOUT_AGENT_SKIP_RESTART=1 _fanout_rollback_to_backup >/dev/null 2>&1 &&
+                _sb_ua_line "面板 已恢复 $(fanout_version)" || _sb_ua_line "面板 ✗ 恢复失败，手动从 ${FANOUT_BIN}.bak 恢复"
+        fi
+    fi
+    if [ -n "$SB_UA_RS_AGENT" ]; then
+        if fanout_agent_svc restart >/dev/null 2>&1 && fanout_agent_wait_running >/dev/null 2>&1; then
+            _sb_ua_line "被控 已重启"
+        else
+            _sb_ua_line "被控 ✗ 重启后未运行（journalctl -u ${FANOUT_AGENT_UNIT}）"
+        fi
+    fi
+}
+
+sb_update_all() {
+    local url="" self="${SB_UA_SELF:-$0}" new_file stage="${SB_UA_STAGE:-1}" main_line="" main_installed=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --url) url="${2:-}"; shift 2 || shift ;;
+            --url=*) url="${1#--url=}"; shift ;;
+            *) shift ;;
+        esac
+    done
+    [ -n "$url" ] || url=$(sb_script_url)
+    if ! sb_url_valid "$url"; then
+        red "脚本地址不对（只能是一行 https:// 地址）：${url}"
+        return 1
+    fi
+    [ -f "$work_dir/sb.sh" ] && main_installed=1
+
+    if [ "$stage" = 1 ]; then
+        green "== 更新脚本 =="
+        sb_url_is_default "$url" || echo "  地址 ${url}"
+        new_file=$(mktemp /tmp/sb-update.XXXXXX.sh) || return 1
+        if ! verified_download "$url" "$new_file" "install_singbox" || ! bash -n "$new_file" ||
+            ! grep -q 'sb_update_all' "$new_file"; then
+            rm -f "$new_file"
+            main_line="主脚本 ✗ 下载失败或校验未通过（旧版本保留）"
+            new_file=""
+            SB_UA_NOHELP=1
+        elif [ "$main_installed" = 1 ]; then
+            # 记住地址（菜单里的「更新脚本」也用它）；默认地址就删掉记录
+            if sb_url_is_default "$url"; then rm -f "$SB_URL_FILE"; else echo "$url" > "$SB_URL_FILE"; fi
+            if cmp -s "$new_file" "$work_dir/sb.sh"; then
+                main_line="主脚本 已是最新"
+                rm -f "$new_file"; new_file=""
+            else
+                cp -f "$work_dir/sb.sh" "$work_dir/sb.sh.bak" 2>/dev/null
+                if install -m 755 "$new_file" "$work_dir/sb.sh.new" && mv -f "$work_dir/sb.sh.new" "$work_dir/sb.sh"; then
+                    ln -sf "$work_dir/sb.sh" /usr/bin/sb
+                    [ -L /usr/bin/b ] && ln -sf "$work_dir/sb.sh" /usr/bin/b
+                    main_line="主脚本 ✓"
+                    rm -f "$new_file"; new_file="$work_dir/sb.sh"
+                else
+                    rm -f "$work_dir/sb.sh.new" "$new_file"; new_file=""
+                    main_line="主脚本 ✗ 落盘失败（旧版本保留）"
+                fi
+            fi
+        else
+            main_line="主脚本 未安装"
+        fi
+        if [ -n "$new_file" ]; then
+            # 其余各项交给新脚本做（新逻辑生效）
+            SB_UA_STAGE=2 SB_UA_MAIN="$main_line" SB_UA_SELF="$new_file" \
+                SB_UA_TMP=$([ "$new_file" != "$work_dir/sb.sh" ] && echo "$new_file") \
+                exec bash "$new_file" update-all --url "$url"
+        fi
+        _sb_ua_line "$main_line"
+    else
+        _sb_ua_line "${SB_UA_MAIN:-主脚本 ✓}"
+    fi
+
+    sb_update_traffic_script "$(sb_sibling_url "$url" "sing-box-name.sh")" 1
+    case $? in
+        0) _sb_ua_line "流量统计 ✓" ;;
+        2) _sb_ua_line "流量统计 已是最新" ;;
+        3) _sb_ua_line "流量统计 未安装" ;;
+        *) _sb_ua_line "流量统计 ✗ ${SB_TRAFFIC_ERR}（旧版本保留）" ;;
+    esac
+    [ -z "${SB_UA_NOHELP:-}" ] && [ -f "$self" ] && _sb_ua_helpers "$self"
+    _sb_ua_web "$url"
+    _sb_ua_fanout
+    [ -n "${SB_UA_TMP:-}" ] && rm -f "$SB_UA_TMP"
+    _sb_ua_restart
+    return 0
 }
 
 bbr_menu() {
@@ -17767,6 +18107,12 @@ ensure_placeholder_users() {
     [ "$changed" = 1 ] && systemctl reload sing-box >/dev/null 2>&1
     return 0
 }
+# 命令行入口：sb update-all [--url 地址]（面板「常用命令 → 更新脚本」用，不问任何问题）
+if [[ "${SB_LOAD_ONLY:-0}" != "1" && "${1:-}" == "update-all" ]]; then
+    shift
+    sb_update_all "$@"
+    exit $?
+fi
 if [[ "${SB_LOAD_ONLY:-0}" != "1" ]]; then
 ensure_service_guards
 # 捕获 Ctrl+C 退出信号
