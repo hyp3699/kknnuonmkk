@@ -69,6 +69,91 @@ _reset_int_trap() {
     trap 'red "已取消操作"; exit' INT
 }
 
+# 服务管理统一封装：systemd / OpenRC 自动分流。
+# Alpine 等 OpenRC 系统没有 systemctl，原来硬编码的 systemctl 会刷 "not found" 且服务不重载。
+# 有 systemctl 先试 systemctl，失败了再回退 rc-service（OpenRC 的 reload 未定义时会返回非零，自动改为 restart）。
+svc_is_active() {
+    local svc="$1"
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$svc" 2>/dev/null; then
+        return 0
+    fi
+    if command -v rc-service >/dev/null 2>&1 && rc-service "$svc" status >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+svc_reload_singbox() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl reload sing-box 2>/dev/null && return 0
+    fi
+    if command -v rc-service >/dev/null 2>&1; then
+        rc-service sing-box reload >/dev/null 2>&1 || rc-service sing-box restart >/dev/null 2>&1
+        rc-service sing-box status >/dev/null 2>&1
+        return $?
+    fi
+    return 1
+}
+
+svc_restart_singbox() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl restart sing-box 2>/dev/null && return 0
+    fi
+    if command -v rc-service >/dev/null 2>&1; then
+        rc-service sing-box restart >/dev/null 2>&1
+        return $?
+    fi
+    return 1
+}
+
+svc_start_singbox() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl start sing-box 2>/dev/null && return 0
+    fi
+    if command -v rc-service >/dev/null 2>&1; then
+        rc-service sing-box start >/dev/null 2>&1
+        return $?
+    fi
+    return 1
+}
+
+svc_stop_singbox() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl stop sing-box 2>/dev/null && return 0
+    fi
+    if command -v rc-service >/dev/null 2>&1; then
+        rc-service sing-box stop >/dev/null 2>&1
+        return $?
+    fi
+    return 1
+}
+
+svc_reload_nginx() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl reload nginx 2>/dev/null && return 0
+    fi
+    if command -v rc-service >/dev/null 2>&1; then
+        rc-service nginx reload >/dev/null 2>&1 || rc-service nginx restart >/dev/null 2>&1
+        return $?
+    fi
+    return 1
+}
+
+svc_restart_nginx() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl restart nginx 2>/dev/null && return 0
+    fi
+    if command -v rc-service >/dev/null 2>&1; then
+        rc-service nginx restart >/dev/null 2>&1
+        return $?
+    fi
+    return 1
+}
+
+# acme.sh --reloadcmd 用：会被写进域名配置、续期时由 acme.sh 自己执行，不能依赖本脚本里的函数，
+# 所以自带 systemd / OpenRC 分流。
+ACME_RELOAD_CMD='if command -v systemctl >/dev/null 2>&1; then systemctl reload nginx >/dev/null 2>&1; systemctl reload sing-box >/dev/null 2>&1; else rc-service nginx reload >/dev/null 2>&1 || rc-service nginx restart >/dev/null 2>&1; rc-service sing-box reload >/dev/null 2>&1 || rc-service sing-box restart >/dev/null 2>&1; fi; true'
+
 generate_vars() {
     local cc=""
     local c1 c2 n1 n2
@@ -190,13 +275,20 @@ check_and_install_nftables() {
             apt-get update -y && apt-get install -y nftables
         elif [ -f /etc/redhat-release ]; then
             yum install -y nftables 2>/dev/null || dnf install -y nftables
+        elif [ -f /etc/alpine-release ] || command -v apk >/dev/null 2>&1; then
+            apk add --no-cache nftables || { echo -e "\033[0;31m[-] nftables 安装失败，请手动安装！\033[0m"; return 1; }
         else
             echo -e "\033[0;31m[-] 未知的 Linux 系统类型，请手动安装 nftables！\033[0m"
             return 1
         fi
         
-        systemctl enable nftables >/dev/null 2>&1
-        systemctl start nftables >/dev/null 2>&1
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl enable nftables >/dev/null 2>&1
+            systemctl start nftables >/dev/null 2>&1
+        elif command -v rc-update >/dev/null 2>&1; then
+            rc-update add nftables default >/dev/null 2>&1 || true
+            rc-service nftables start >/dev/null 2>&1 || true
+        fi
         echo -e "\033[0;32m[+] nftables 自动安装完成！\033[0m"
         sleep 1
     fi
@@ -1173,7 +1265,7 @@ cf_tunnel_detail() {
         is_local_tunnel=1
     fi
     if [[ "$is_local_tunnel" == "1" ]]; then
-        systemctl stop sing-box 2>/dev/null
+        svc_stop_singbox 2>/dev/null
         sleep 2
     fi
     delete_response=$(cf_call DELETE \
@@ -1203,12 +1295,12 @@ cf_tunnel_detail() {
             done <<< "$(echo "$hostnames" | tr ',' '\n')"
         fi
         if [[ "$is_local_tunnel" == "1" ]]; then
-            systemctl restart sing-box 2>/dev/null
+            svc_restart_singbox 2>/dev/null
         fi
         green "Tunnel 删除成功！"
     else
         if [[ "$is_local_tunnel" == "1" ]]; then
-            systemctl start sing-box 2>/dev/null
+            svc_start_singbox 2>/dev/null
         fi
         red "Tunnel 删除失败！"
         echo "$delete_response" |
@@ -2549,43 +2641,463 @@ run_ip_ssl_task() {
     "$acme_cmd" --set-default-ca --server letsencrypt >/dev/null 2>&1
     local release_80="/root/release_80.sh"
     local restore_80="/root/restore_80.sh"
-    cat > "$release_80" <<'EOF'
+    mkdir -p /root
+    cat > "$release_80" <<'FANOUT_RELEASE_80_EOF'
 #!/bin/bash
-# 释放 80 端口：先停掉占用的服务并记录下来（供 post-hook 恢复），再杀残留进程。
-if command -v ss >/dev/null 2>&1; then
-    occupant=$(ss -tulpn 'sport = :80' 2>/dev/null | grep -o 'users:(("[^"]*"' | cut -d'"' -f2 | head -n1)
-    if [[ -n "$occupant" ]] && systemctl is-active --quiet "$occupant" 2>/dev/null; then
-        systemctl stop "$occupant" >/dev/null 2>&1
-        echo "$occupant" > /root/last_80_occupant.txt
-        sleep 1
+# fanout: 临时释放 80 端口（acme.sh 80 端口 standalone / IP 证书申请与续期）
+# 记录原本监听 80 端口的服务、停止它们、清理残留占用，并临时放行防火墙 80/tcp。
+# 与 restore_80.sh 配对；状态保存在 ${FANOUT_80_STATE_DIR:-/root}。
+
+STATE_DIR="${FANOUT_80_STATE_DIR:-/root}"
+SERVICES_FILE="$STATE_DIR/.fanout-80-services"
+FW_FILE="$STATE_DIR/.fanout-80-firewall"
+LEGACY_FILE="$STATE_DIR/last_80_occupant.txt"
+# 统一用英文输出，方便解析 ufw/firewalld/nft 的状态文字
+export LC_ALL=C 2>/dev/null || true
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+
+log() { echo "[release_80] $*"; }
+have_cmd() { command -v "$1" >/dev/null 2>&1; }
+
+collect_pids() {
+    if have_cmd ss; then
+        ss -tulpn 'sport = :80' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
+    elif have_cmd lsof; then
+        lsof -t -iTCP:80 -sTCP:LISTEN 2>/dev/null | grep -E '^[0-9]+$' | sort -u
+    elif have_cmd fuser; then
+        fuser 80/tcp 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -u
     fi
-    for pid in $(ss -tulpn 'sport = :80' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d'=' -f2 | sort -u); do
-        kill -0 "$pid" 2>/dev/null && kill -9 "$pid" >/dev/null 2>&1
+}
+
+proc_table() {
+    # 每行：PID 进程名
+    if have_cmd ss; then
+        ss -tulpn 'sport = :80' 2>/dev/null | grep -o '"[^"]*",pid=[0-9]*' | sed 's/^"\([^"]*\)",pid=\([0-9]*\)/\2 \1/'
+    fi
+    for pid in $(collect_pids); do
+        name=$(cat "/proc/$pid/comm" 2>/dev/null | tr -d '\n')
+        [ -n "$name" ] && echo "$pid $name"
+    done
+}
+
+systemd_unit_of_pid() {
+    cg=$(cat "/proc/$1/cgroup" 2>/dev/null | head -n1)
+    echo "$cg" | sed -n 's|.*/\([^/]*\.service\)$|\1|p' | head -n1 | sed 's/\.service$//'
+}
+
+service_active() {
+    svc="$1"
+    if have_cmd systemctl && systemctl is-active --quiet "$svc" 2>/dev/null; then
+        return 0
+    fi
+    if have_cmd rc-service && rc-service "$svc" status >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+service_known() {
+    svc="$1"
+    if have_cmd systemctl; then
+        systemctl cat "$svc" >/dev/null 2>&1 && return 0
+        systemctl is-active "$svc" >/dev/null 2>&1 && return 0
+        systemctl is-enabled "$svc" >/dev/null 2>&1 && return 0
+    fi
+    if have_cmd rc-service; then
+        rc-service "$svc" status >/dev/null 2>&1 && return 0
+        [ -f "/etc/init.d/$svc" ] && return 0
+    fi
+    return 1
+}
+
+service_ignored() {
+    # 跳过 docker.service / containerd.service：docker-proxy 发布 80 端口时进程挂在 docker.service 下，
+    # 停掉它会把整机所有容器一起停掉
+    case "$1" in
+        docker|docker.service|containerd|containerd.service) return 0 ;;
+    esac
+    return 1
+}
+
+service_candidates_for() {
+    case "$1" in
+        nginx) echo "nginx openresty" ;;
+        openresty) echo "openresty nginx" ;;
+        apache2) echo "apache2 apache httpd" ;;
+        httpd) echo "httpd apache2 apache" ;;
+        apache) echo "apache apache2 httpd" ;;
+        caddy) echo "caddy" ;;
+        haproxy) echo "haproxy" ;;
+        sing-box) echo "sing-box" ;;
+        traefik) echo "traefik" ;;
+        envoy) echo "envoy" ;;
+        fanout) echo "fanout" ;;
+        nginx*) echo "nginx openresty" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+discover_services() {
+    svcs=""
+    add_svc() {
+        case " $svcs " in
+            *" $1 "*) ;;
+            *) svcs="${svcs:+$svcs }$1" ;;
+        esac
+    }
+    table=$(proc_table | sort -u)
+    for pid in $(collect_pids); do
+        unit=$(systemd_unit_of_pid "$pid")
+        if [ -n "$unit" ] && ! service_ignored "$unit" && service_known "$unit"; then
+            add_svc "$unit"
+        fi
+        name=$(printf '%s\n' "$table" | awk -v p="$pid" '$1==p {print $2; exit}')
+        [ -z "$name" ] && name=$(cat "/proc/$pid/comm" 2>/dev/null)
+        if [ -n "$name" ]; then
+            cands=$(service_candidates_for "$name")
+            exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)
+            case "$exe" in
+                *openresty*) cands="openresty nginx" ;;
+            esac
+            for cand in $cands; do
+                service_ignored "$cand" && continue
+                if service_active "$cand"; then
+                    add_svc "$cand"
+                    break
+                fi
+            done
+        fi
+    done
+    printf '%s\n' $svcs
+}
+
+record_services() {
+    existing=""
+    [ -f "$SERVICES_FILE" ] && existing=$(cat "$SERVICES_FILE" 2>/dev/null)
+    [ -f "$LEGACY_FILE" ] && existing="$existing
+$(cat "$LEGACY_FILE" 2>/dev/null)"
+    tmp="$STATE_DIR/.fanout-80-services.tmp.$$"
+    {
+        for s in "$@"; do
+            [ -n "$s" ] && printf '%s\n' "$s"
+        done
+        printf '%s\n' "$existing"
+    } | tr -d ' \t\r' | grep -v '^$' | sort -u > "$tmp"
+    if [ -s "$tmp" ]; then
+        mv -f "$tmp" "$SERVICES_FILE" 2>/dev/null || { cat "$tmp" > "$SERVICES_FILE"; rm -f "$tmp"; }
+        first=$(head -n1 "$SERVICES_FILE")
+        [ -n "$first" ] && printf '%s\n' "$first" > "$LEGACY_FILE"
+    else
+        rm -f "$tmp"
+    fi
+}
+
+stop_service() {
+    svc="$1"
+    service_ignored "$svc" && return 1
+    if have_cmd systemctl && systemctl is-active --quiet "$svc" 2>/dev/null; then
+        systemctl stop "$svc" >/dev/null 2>&1
+        log "已停止服务 $svc"
+        return 0
+    fi
+    if have_cmd rc-service && rc-service "$svc" status >/dev/null 2>&1; then
+        rc-service "$svc" stop >/dev/null 2>&1
+        log "已停止服务 $svc"
+        return 0
+    fi
+    return 1
+}
+
+kill_port80() {
+    for pid in $(collect_pids); do
+        kill -0 "$pid" 2>/dev/null || continue
+        kill -TERM "$pid" 2>/dev/null || true
     done
     sleep 1
-fi
-if command -v fuser >/dev/null 2>&1; then
-    fuser -k -9 80/tcp >/dev/null 2>&1
-    sleep 1
-fi
-EOF
-    chmod +x "$release_80"
-    cat > "$restore_80" <<'EOF'
-#!/bin/bash
-if [[ -f /root/last_80_occupant.txt ]]; then
-    occupant=$(cat /root/last_80_occupant.txt)
-    if [[ -n "$occupant" ]]; then
-        systemctl start "$occupant" >/dev/null 2>&1
+    for pid in $(collect_pids); do
+        kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+    done
+    if have_cmd fuser; then
+        fuser -k -9 80/tcp >/dev/null 2>&1 || true
     fi
-    rm -f /root/last_80_occupant.txt
-fi
-# 兜底：已设开机自启却没在跑的 nginx / sing-box 一律拉起（hook 被打断或记录丢失时也不会一直停着）
-for svc in nginx sing-box; do
-    systemctl is-enabled --quiet "$svc" 2>/dev/null && ! systemctl is-active --quiet "$svc" 2>/dev/null && systemctl start "$svc" >/dev/null 2>&1
-done
-exit 0
-EOF
+    n=0
+    while [ "$n" -lt 10 ]; do
+        live=""
+        for pid in $(collect_pids); do
+            kill -0 "$pid" 2>/dev/null && live="$live $pid"
+        done
+        [ -z "$live" ] && break
+        for pid in $live; do
+            kill -KILL "$pid" 2>/dev/null || true
+        done
+        sleep 0.5 2>/dev/null || sleep 1
+        n=$((n + 1))
+    done
+}
+
+fw_mark() {
+    backend="$1"
+    [ -f "$FW_FILE" ] || : > "$FW_FILE"
+    grep -Fxq "$backend" "$FW_FILE" 2>/dev/null || echo "$backend" >> "$FW_FILE"
+    log "已临时放行防火墙 80/tcp（$backend）"
+}
+
+open_firewall_80() {
+    # 之前已经临时放行过：保留原记录，不再把已加的规则误判成“原本就放行”
+    if [ -s "$FW_FILE" ]; then
+        return 0
+    fi
+    if have_cmd ufw; then
+        ust=$(ufw status 2>/dev/null)
+        if printf '%s\n' "$ust" | grep -q 'Status: active'; then
+            if printf '%s\n' "$ust" | grep -Eq '(^|[[:space:]])80(/tcp)?([[:space:]]+\(v6\))?[[:space:]]+ALLOW'; then
+                log "ufw 已放行 80 端口，无需改动"
+            else
+                if ufw allow 80/tcp >/dev/null 2>&1; then
+                    fw_mark ufw
+                fi
+            fi
+        fi
+    fi
+    if have_cmd firewall-cmd; then
+        if [ "$(firewall-cmd --state 2>/dev/null)" = "running" ]; then
+            if firewall-cmd --query-port=80/tcp >/dev/null 2>&1 || firewall-cmd --query-service=http >/dev/null 2>&1; then
+                log "firewalld 已放行 80 端口，无需改动"
+            else
+                if firewall-cmd --add-port=80/tcp >/dev/null 2>&1; then
+                    fw_mark firewalld
+                fi
+            fi
+        fi
+    fi
+    if have_cmd nft; then
+        input=$(nft list chain inet filter input 2>/dev/null)
+        chain=$(nft list chain inet filter script_input 2>/dev/null)
+        if [ -n "$input" ] || [ -n "$chain" ]; then
+            if printf '%s\n%s\n' "$chain" "$input" | grep -Eq 'tcp dport 80([[:space:],;]|$).*accept'; then
+                log "nftables 已放行 80 端口，无需改动"
+            else
+                policy=$(printf '%s\n' "$input" | sed -n 's/.*policy \([a-z]*\).*/\1/p' | head -n1)
+                if [ "$policy" = "drop" ] || [ "$policy" = "reject" ] || printf '%s\n' "$chain" | grep -qE 'drop|reject'; then
+                    if nft add rule inet filter script_input tcp dport 80 accept comment FanoutTemp80 >/dev/null 2>&1; then
+                        fw_mark nft
+                    fi
+                fi
+            fi
+        fi
+    fi
+    if have_cmd iptables; then
+        if iptables -C INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1; then
+            log "iptables 已放行 80 端口，无需改动"
+        else
+            rules=$(iptables -S INPUT 2>/dev/null)
+            policy=$(printf '%s\n' "$rules" | sed -n 's/^-P INPUT \([A-Z]*\).*/\1/p')
+            has_accept=$(printf '%s\n' "$rules" | grep -E -- '-p tcp.*--dport 80([^0-9]|$).*ACCEPT' | head -n1)
+            if [ -z "$has_accept" ]; then
+                if [ "$policy" = "DROP" ] || printf '%s\n' "$rules" | grep -Eq -- '-j (DROP|REJECT)'; then
+                    if iptables -I INPUT 1 -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1; then
+                        fw_mark iptables
+                    fi
+                fi
+            fi
+        fi
+    fi
+    if have_cmd ip6tables; then
+        if ip6tables -C INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1; then
+            :
+        else
+            rules6=$(ip6tables -S INPUT 2>/dev/null)
+            policy6=$(printf '%s\n' "$rules6" | sed -n 's/^-P INPUT \([A-Z]*\).*/\1/p')
+            has_accept6=$(printf '%s\n' "$rules6" | grep -E -- '-p tcp.*--dport 80([^0-9]|$).*ACCEPT' | head -n1)
+            if [ -z "$has_accept6" ]; then
+                if [ "$policy6" = "DROP" ] || printf '%s\n' "$rules6" | grep -Eq -- '-j (DROP|REJECT)'; then
+                    if ip6tables -I INPUT 1 -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1; then
+                        fw_mark ip6tables
+                    fi
+                fi
+            fi
+        fi
+    fi
+    return 0
+}
+
+main_release() {
+    svcs=$(discover_services)
+    if [ -n "$svcs" ]; then
+        record_services $svcs
+    fi
+    if [ -s "$SERVICES_FILE" ]; then
+        while IFS= read -r svc; do
+            [ -z "$svc" ] && continue
+            stop_service "$svc"
+        done < "$SERVICES_FILE"
+        sleep 1
+    fi
+    kill_port80
+    open_firewall_80
+    return 0
+}
+main_release
+FANOUT_RELEASE_80_EOF
+    chmod +x "$release_80"
+    cat > "$restore_80" <<'FANOUT_RESTORE_80_EOF'
+#!/bin/bash
+# fanout: 恢复原本监听 80 端口的服务，并撤回 release_80.sh 临时放行的防火墙 80/tcp 规则。
+# 恢复失败会写 stderr 并返回非 0，不静默吞掉。
+
+STATE_DIR="${FANOUT_80_STATE_DIR:-/root}"
+SERVICES_FILE="$STATE_DIR/.fanout-80-services"
+FW_FILE="$STATE_DIR/.fanout-80-firewall"
+LEGACY_FILE="$STATE_DIR/last_80_occupant.txt"
+# 统一用英文输出，方便解析 ufw/firewalld/nft 的状态文字
+export LC_ALL=C 2>/dev/null || true
+
+log() { echo "[restore_80] $*"; }
+have_cmd() { command -v "$1" >/dev/null 2>&1; }
+
+collect_pids() {
+    if have_cmd ss; then
+        ss -tulpn 'sport = :80' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
+    elif have_cmd lsof; then
+        lsof -t -iTCP:80 -sTCP:LISTEN 2>/dev/null | grep -E '^[0-9]+$' | sort -u
+    elif have_cmd fuser; then
+        fuser 80/tcp 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -u
+    fi
+}
+
+service_active() {
+    svc="$1"
+    if have_cmd systemctl && systemctl is-active --quiet "$svc" 2>/dev/null; then
+        return 0
+    fi
+    if have_cmd rc-service && rc-service "$svc" status >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+start_service() {
+    svc="$1"
+    if service_active "$svc"; then
+        return 0
+    fi
+    if have_cmd systemctl; then
+        systemctl start "$svc" >/dev/null 2>&1 || true
+        sleep 1
+        service_active "$svc" && return 0
+    fi
+    if have_cmd rc-service; then
+        rc-service "$svc" start >/dev/null 2>&1 || true
+        sleep 1
+        service_active "$svc" && return 0
+    fi
+    return 1
+}
+
+close_firewall_80() {
+    [ -f "$FW_FILE" ] || return 0
+    while IFS= read -r backend || [ -n "$backend" ]; do
+        [ -z "$backend" ] && continue
+        case "$backend" in
+            ufw)
+                ufw delete allow 80/tcp >/dev/null 2>&1 || true
+                log "已撤回 ufw 临时放行 80/tcp"
+                ;;
+            firewalld)
+                firewall-cmd --remove-port=80/tcp >/dev/null 2>&1 || true
+                log "已撤回 firewalld 临时放行 80/tcp"
+                ;;
+            nft)
+                handles=$(nft -a list chain inet filter script_input 2>/dev/null | grep 'FanoutTemp80' | sed -n 's/.*handle \([0-9]*\).*/\1/p')
+                for h in $handles; do
+                    nft delete rule inet filter script_input handle "$h" >/dev/null 2>&1 || true
+                done
+                log "已撤回 nftables 临时放行 80/tcp"
+                ;;
+            iptables)
+                iptables -D INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1 || true
+                log "已撤回 iptables 临时放行 80/tcp"
+                ;;
+            ip6tables)
+                ip6tables -D INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1 || true
+                log "已撤回 ip6tables 临时放行 80/tcp"
+                ;;
+        esac
+    done < "$FW_FILE"
+    rm -f "$FW_FILE"
+}
+
+main_restore() {
+    had_state=0
+    [ -s "$SERVICES_FILE" ] && had_state=1
+    [ -s "$LEGACY_FILE" ] && had_state=1
+    [ -s "$FW_FILE" ] && had_state=1
+    if [ "$had_state" = "0" ]; then
+        return 0
+    fi
+    tmp="$STATE_DIR/.fanout-80-restore.tmp.$$"
+    : > "$tmp"
+    [ -s "$SERVICES_FILE" ] && cat "$SERVICES_FILE" >> "$tmp" 2>/dev/null
+    [ -s "$LEGACY_FILE" ] && cat "$LEGACY_FILE" >> "$tmp" 2>/dev/null
+    sed 's/[[:space:]]//g' "$tmp" | grep -v '^$' | sort -u > "$tmp.u"
+    mv -f "$tmp.u" "$tmp" 2>/dev/null || true
+    if [ -s "$tmp" ]; then
+        # 有原服务要恢复：先清掉还可能占着 80 端口的残留进程（例如超时遗留的 acme standalone / socat）
+        for pid in $(collect_pids); do
+            kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null || true
+        done
+        sleep 1
+        for pid in $(collect_pids); do
+            kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+        done
+        n=0
+        while [ "$n" -lt 10 ]; do
+            live=""
+            for pid in $(collect_pids); do
+                kill -0 "$pid" 2>/dev/null && live="$live $pid"
+            done
+            [ -z "$live" ] && break
+            for pid in $live; do
+                kill -KILL "$pid" 2>/dev/null || true
+            done
+            sleep 0.5 2>/dev/null || sleep 1
+            n=$((n + 1))
+        done
+    fi
+    rc=0
+    if [ -s "$tmp" ]; then
+        while IFS= read -r svc; do
+            [ -z "$svc" ] && continue
+            if start_service "$svc"; then
+                log "已恢复服务 $svc"
+            else
+                log "服务 $svc 恢复失败"
+                echo "[restore_80] 服务 $svc 未能恢复运行" >&2
+                rc=1
+            fi
+        done < "$tmp"
+    fi
+    close_firewall_80
+    if [ "$rc" = "0" ]; then
+        rm -f "$SERVICES_FILE" "$LEGACY_FILE" "$tmp"
+    else
+        # 保留待恢复的服务名单，方便面板兜底或再次执行恢复；防火墙临时规则已撤回
+        if [ -s "$tmp" ]; then
+            cp -f "$tmp" "$SERVICES_FILE" 2>/dev/null || cat "$tmp" > "$SERVICES_FILE"
+        fi
+        rm -f "$tmp"
+    fi
+    return "$rc"
+}
+main_restore
+FANOUT_RESTORE_80_EOF
     chmod +x "$restore_80"
+    # 旧版把钩子写在 $HOME/.acme.sh/release_80.sh / restore_80.sh，已签发域名的 acme 配置里记的仍是那个路径；
+    # 同步一份过去，旧域名自动续期也能用上新逻辑（状态文件统一在 /root/.fanout-80-*）。
+    if [ -d "$HOME/.acme.sh" ]; then
+        cp -f "$release_80" "$HOME/.acme.sh/release_80.sh" 2>/dev/null && chmod +x "$HOME/.acme.sh/release_80.sh" 2>/dev/null || true
+        cp -f "$restore_80" "$HOME/.acme.sh/restore_80.sh" 2>/dev/null && chmod +x "$HOME/.acme.sh/restore_80.sh" 2>/dev/null || true
+    fi
     local -a ip_sources=()
     local local_ipv4
     local local_ipv6
@@ -2666,13 +3178,16 @@ EOF
         red "${source}: ${ip} 证书申请失败！"
         return 1
     fi
+    "$restore_80" >/dev/null 2>&1
     if ! "$acme_cmd" \
         --installcert \
         -d "$ip" \
         --key-file "${save_path}/privkey.pem" \
         --fullchain-file "${save_path}/fullchain.pem" \
         --ecc \
-        --reloadcmd "systemctl reload nginx >/dev/null 2>&1; systemctl reload sing-box >/dev/null 2>&1; true"
+        --pre-hook "$release_80" \
+        --post-hook "$restore_80" \
+        --reloadcmd "$ACME_RELOAD_CMD"
     then
         "$restore_80" >/dev/null 2>&1
         _reset_int_trap
@@ -2711,63 +3226,465 @@ run_ssl_task() {
     key_file=""
     manage_packages "install" "curl" "socat" "cron" "psmisc"
     mkdir -p "$HOME/.acme.sh"
-    cat << 'EOF' > "$HOME/.acme.sh/release_80.sh"
+    local release_80="/root/release_80.sh"
+    local restore_80="/root/restore_80.sh"
+    mkdir -p /root
+    cat > "$release_80" <<'FANOUT_RELEASE_80_EOF'
 #!/bin/bash
+# fanout: 临时释放 80 端口（acme.sh 80 端口 standalone / IP 证书申请与续期）
+# 记录原本监听 80 端口的服务、停止它们、清理残留占用，并临时放行防火墙 80/tcp。
+# 与 restore_80.sh 配对；状态保存在 ${FANOUT_80_STATE_DIR:-/root}。
 
-if command -v ss >/dev/null 2>&1; then
-    pids=$(ss -tulpn 'sport = :80' 2>/dev/null |
-        grep -o 'pid=[0-9]*' |
-        cut -d'=' -f2 |
-        sort -u)
+STATE_DIR="${FANOUT_80_STATE_DIR:-/root}"
+SERVICES_FILE="$STATE_DIR/.fanout-80-services"
+FW_FILE="$STATE_DIR/.fanout-80-firewall"
+LEGACY_FILE="$STATE_DIR/last_80_occupant.txt"
+# 统一用英文输出，方便解析 ufw/firewalld/nft 的状态文字
+export LC_ALL=C 2>/dev/null || true
+mkdir -p "$STATE_DIR" 2>/dev/null || true
 
-    occupant=$(ss -tulpn 'sport = :80' 2>/dev/null |
-        grep -o 'users:(("[^"]*"' |
-        cut -d'"' -f2 |
-        head -n1)
+log() { echo "[release_80] $*"; }
+have_cmd() { command -v "$1" >/dev/null 2>&1; }
 
-    if [[ -n "$pids" || -n "$occupant" ]]; then
+collect_pids() {
+    if have_cmd ss; then
+        ss -tulpn 'sport = :80' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
+    elif have_cmd lsof; then
+        lsof -t -iTCP:80 -sTCP:LISTEN 2>/dev/null | grep -E '^[0-9]+$' | sort -u
+    elif have_cmd fuser; then
+        fuser 80/tcp 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -u
+    fi
+}
 
-        if [[ -n "$occupant" ]] &&
-           systemctl is-active --quiet "$occupant" 2>/dev/null; then
+proc_table() {
+    # 每行：PID 进程名
+    if have_cmd ss; then
+        ss -tulpn 'sport = :80' 2>/dev/null | grep -o '"[^"]*",pid=[0-9]*' | sed 's/^"\([^"]*\)",pid=\([0-9]*\)/\2 \1/'
+    fi
+    for pid in $(collect_pids); do
+        name=$(cat "/proc/$pid/comm" 2>/dev/null | tr -d '\n')
+        [ -n "$name" ] && echo "$pid $name"
+    done
+}
 
-            systemctl stop "$occupant" >/dev/null 2>&1
-            echo "$occupant" > "$HOME/.acme.sh/last_80_occupant.txt"
+systemd_unit_of_pid() {
+    cg=$(cat "/proc/$1/cgroup" 2>/dev/null | head -n1)
+    echo "$cg" | sed -n 's|.*/\([^/]*\.service\)$|\1|p' | head -n1 | sed 's/\.service$//'
+}
 
-            sleep 1
+service_active() {
+    svc="$1"
+    if have_cmd systemctl && systemctl is-active --quiet "$svc" 2>/dev/null; then
+        return 0
+    fi
+    if have_cmd rc-service && rc-service "$svc" status >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+service_known() {
+    svc="$1"
+    if have_cmd systemctl; then
+        systemctl cat "$svc" >/dev/null 2>&1 && return 0
+        systemctl is-active "$svc" >/dev/null 2>&1 && return 0
+        systemctl is-enabled "$svc" >/dev/null 2>&1 && return 0
+    fi
+    if have_cmd rc-service; then
+        rc-service "$svc" status >/dev/null 2>&1 && return 0
+        [ -f "/etc/init.d/$svc" ] && return 0
+    fi
+    return 1
+}
+
+service_ignored() {
+    # 跳过 docker.service / containerd.service：docker-proxy 发布 80 端口时进程挂在 docker.service 下，
+    # 停掉它会把整机所有容器一起停掉
+    case "$1" in
+        docker|docker.service|containerd|containerd.service) return 0 ;;
+    esac
+    return 1
+}
+
+service_candidates_for() {
+    case "$1" in
+        nginx) echo "nginx openresty" ;;
+        openresty) echo "openresty nginx" ;;
+        apache2) echo "apache2 apache httpd" ;;
+        httpd) echo "httpd apache2 apache" ;;
+        apache) echo "apache apache2 httpd" ;;
+        caddy) echo "caddy" ;;
+        haproxy) echo "haproxy" ;;
+        sing-box) echo "sing-box" ;;
+        traefik) echo "traefik" ;;
+        envoy) echo "envoy" ;;
+        fanout) echo "fanout" ;;
+        nginx*) echo "nginx openresty" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+discover_services() {
+    svcs=""
+    add_svc() {
+        case " $svcs " in
+            *" $1 "*) ;;
+            *) svcs="${svcs:+$svcs }$1" ;;
+        esac
+    }
+    table=$(proc_table | sort -u)
+    for pid in $(collect_pids); do
+        unit=$(systemd_unit_of_pid "$pid")
+        if [ -n "$unit" ] && ! service_ignored "$unit" && service_known "$unit"; then
+            add_svc "$unit"
         fi
+        name=$(printf '%s\n' "$table" | awk -v p="$pid" '$1==p {print $2; exit}')
+        [ -z "$name" ] && name=$(cat "/proc/$pid/comm" 2>/dev/null)
+        if [ -n "$name" ]; then
+            cands=$(service_candidates_for "$name")
+            exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)
+            case "$exe" in
+                *openresty*) cands="openresty nginx" ;;
+            esac
+            for cand in $cands; do
+                service_ignored "$cand" && continue
+                if service_active "$cand"; then
+                    add_svc "$cand"
+                    break
+                fi
+            done
+        fi
+    done
+    printf '%s\n' $svcs
+}
 
-        for pid in $pids; do
-            if kill -0 "$pid" 2>/dev/null; then
-                kill -9 "$pid" >/dev/null 2>&1
+record_services() {
+    existing=""
+    [ -f "$SERVICES_FILE" ] && existing=$(cat "$SERVICES_FILE" 2>/dev/null)
+    [ -f "$LEGACY_FILE" ] && existing="$existing
+$(cat "$LEGACY_FILE" 2>/dev/null)"
+    tmp="$STATE_DIR/.fanout-80-services.tmp.$$"
+    {
+        for s in "$@"; do
+            [ -n "$s" ] && printf '%s\n' "$s"
+        done
+        printf '%s\n' "$existing"
+    } | tr -d ' \t\r' | grep -v '^$' | sort -u > "$tmp"
+    if [ -s "$tmp" ]; then
+        mv -f "$tmp" "$SERVICES_FILE" 2>/dev/null || { cat "$tmp" > "$SERVICES_FILE"; rm -f "$tmp"; }
+        first=$(head -n1 "$SERVICES_FILE")
+        [ -n "$first" ] && printf '%s\n' "$first" > "$LEGACY_FILE"
+    else
+        rm -f "$tmp"
+    fi
+}
+
+stop_service() {
+    svc="$1"
+    service_ignored "$svc" && return 1
+    if have_cmd systemctl && systemctl is-active --quiet "$svc" 2>/dev/null; then
+        systemctl stop "$svc" >/dev/null 2>&1
+        log "已停止服务 $svc"
+        return 0
+    fi
+    if have_cmd rc-service && rc-service "$svc" status >/dev/null 2>&1; then
+        rc-service "$svc" stop >/dev/null 2>&1
+        log "已停止服务 $svc"
+        return 0
+    fi
+    return 1
+}
+
+kill_port80() {
+    for pid in $(collect_pids); do
+        kill -0 "$pid" 2>/dev/null || continue
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+    sleep 1
+    for pid in $(collect_pids); do
+        kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+    done
+    if have_cmd fuser; then
+        fuser -k -9 80/tcp >/dev/null 2>&1 || true
+    fi
+    n=0
+    while [ "$n" -lt 10 ]; do
+        live=""
+        for pid in $(collect_pids); do
+            kill -0 "$pid" 2>/dev/null && live="$live $pid"
+        done
+        [ -z "$live" ] && break
+        for pid in $live; do
+            kill -KILL "$pid" 2>/dev/null || true
+        done
+        sleep 0.5 2>/dev/null || sleep 1
+        n=$((n + 1))
+    done
+}
+
+fw_mark() {
+    backend="$1"
+    [ -f "$FW_FILE" ] || : > "$FW_FILE"
+    grep -Fxq "$backend" "$FW_FILE" 2>/dev/null || echo "$backend" >> "$FW_FILE"
+    log "已临时放行防火墙 80/tcp（$backend）"
+}
+
+open_firewall_80() {
+    # 之前已经临时放行过：保留原记录，不再把已加的规则误判成“原本就放行”
+    if [ -s "$FW_FILE" ]; then
+        return 0
+    fi
+    if have_cmd ufw; then
+        ust=$(ufw status 2>/dev/null)
+        if printf '%s\n' "$ust" | grep -q 'Status: active'; then
+            if printf '%s\n' "$ust" | grep -Eq '(^|[[:space:]])80(/tcp)?([[:space:]]+\(v6\))?[[:space:]]+ALLOW'; then
+                log "ufw 已放行 80 端口，无需改动"
+            else
+                if ufw allow 80/tcp >/dev/null 2>&1; then
+                    fw_mark ufw
+                fi
             fi
+        fi
+    fi
+    if have_cmd firewall-cmd; then
+        if [ "$(firewall-cmd --state 2>/dev/null)" = "running" ]; then
+            if firewall-cmd --query-port=80/tcp >/dev/null 2>&1 || firewall-cmd --query-service=http >/dev/null 2>&1; then
+                log "firewalld 已放行 80 端口，无需改动"
+            else
+                if firewall-cmd --add-port=80/tcp >/dev/null 2>&1; then
+                    fw_mark firewalld
+                fi
+            fi
+        fi
+    fi
+    if have_cmd nft; then
+        input=$(nft list chain inet filter input 2>/dev/null)
+        chain=$(nft list chain inet filter script_input 2>/dev/null)
+        if [ -n "$input" ] || [ -n "$chain" ]; then
+            if printf '%s\n%s\n' "$chain" "$input" | grep -Eq 'tcp dport 80([[:space:],;]|$).*accept'; then
+                log "nftables 已放行 80 端口，无需改动"
+            else
+                policy=$(printf '%s\n' "$input" | sed -n 's/.*policy \([a-z]*\).*/\1/p' | head -n1)
+                if [ "$policy" = "drop" ] || [ "$policy" = "reject" ] || printf '%s\n' "$chain" | grep -qE 'drop|reject'; then
+                    if nft add rule inet filter script_input tcp dport 80 accept comment FanoutTemp80 >/dev/null 2>&1; then
+                        fw_mark nft
+                    fi
+                fi
+            fi
+        fi
+    fi
+    if have_cmd iptables; then
+        if iptables -C INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1; then
+            log "iptables 已放行 80 端口，无需改动"
+        else
+            rules=$(iptables -S INPUT 2>/dev/null)
+            policy=$(printf '%s\n' "$rules" | sed -n 's/^-P INPUT \([A-Z]*\).*/\1/p')
+            has_accept=$(printf '%s\n' "$rules" | grep -E -- '-p tcp.*--dport 80([^0-9]|$).*ACCEPT' | head -n1)
+            if [ -z "$has_accept" ]; then
+                if [ "$policy" = "DROP" ] || printf '%s\n' "$rules" | grep -Eq -- '-j (DROP|REJECT)'; then
+                    if iptables -I INPUT 1 -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1; then
+                        fw_mark iptables
+                    fi
+                fi
+            fi
+        fi
+    fi
+    if have_cmd ip6tables; then
+        if ip6tables -C INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1; then
+            :
+        else
+            rules6=$(ip6tables -S INPUT 2>/dev/null)
+            policy6=$(printf '%s\n' "$rules6" | sed -n 's/^-P INPUT \([A-Z]*\).*/\1/p')
+            has_accept6=$(printf '%s\n' "$rules6" | grep -E -- '-p tcp.*--dport 80([^0-9]|$).*ACCEPT' | head -n1)
+            if [ -z "$has_accept6" ]; then
+                if [ "$policy6" = "DROP" ] || printf '%s\n' "$rules6" | grep -Eq -- '-j (DROP|REJECT)'; then
+                    if ip6tables -I INPUT 1 -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1; then
+                        fw_mark ip6tables
+                    fi
+                fi
+            fi
+        fi
+    fi
+    return 0
+}
+
+main_release() {
+    svcs=$(discover_services)
+    if [ -n "$svcs" ]; then
+        record_services $svcs
+    fi
+    if [ -s "$SERVICES_FILE" ]; then
+        while IFS= read -r svc; do
+            [ -z "$svc" ] && continue
+            stop_service "$svc"
+        done < "$SERVICES_FILE"
+        sleep 1
+    fi
+    kill_port80
+    open_firewall_80
+    return 0
+}
+main_release
+FANOUT_RELEASE_80_EOF
+    chmod +x "$release_80"
+    cat > "$restore_80" <<'FANOUT_RESTORE_80_EOF'
+#!/bin/bash
+# fanout: 恢复原本监听 80 端口的服务，并撤回 release_80.sh 临时放行的防火墙 80/tcp 规则。
+# 恢复失败会写 stderr 并返回非 0，不静默吞掉。
+
+STATE_DIR="${FANOUT_80_STATE_DIR:-/root}"
+SERVICES_FILE="$STATE_DIR/.fanout-80-services"
+FW_FILE="$STATE_DIR/.fanout-80-firewall"
+LEGACY_FILE="$STATE_DIR/last_80_occupant.txt"
+# 统一用英文输出，方便解析 ufw/firewalld/nft 的状态文字
+export LC_ALL=C 2>/dev/null || true
+
+log() { echo "[restore_80] $*"; }
+have_cmd() { command -v "$1" >/dev/null 2>&1; }
+
+collect_pids() {
+    if have_cmd ss; then
+        ss -tulpn 'sport = :80' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
+    elif have_cmd lsof; then
+        lsof -t -iTCP:80 -sTCP:LISTEN 2>/dev/null | grep -E '^[0-9]+$' | sort -u
+    elif have_cmd fuser; then
+        fuser 80/tcp 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -u
+    fi
+}
+
+service_active() {
+    svc="$1"
+    if have_cmd systemctl && systemctl is-active --quiet "$svc" 2>/dev/null; then
+        return 0
+    fi
+    if have_cmd rc-service && rc-service "$svc" status >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+start_service() {
+    svc="$1"
+    if service_active "$svc"; then
+        return 0
+    fi
+    if have_cmd systemctl; then
+        systemctl start "$svc" >/dev/null 2>&1 || true
+        sleep 1
+        service_active "$svc" && return 0
+    fi
+    if have_cmd rc-service; then
+        rc-service "$svc" start >/dev/null 2>&1 || true
+        sleep 1
+        service_active "$svc" && return 0
+    fi
+    return 1
+}
+
+close_firewall_80() {
+    [ -f "$FW_FILE" ] || return 0
+    while IFS= read -r backend || [ -n "$backend" ]; do
+        [ -z "$backend" ] && continue
+        case "$backend" in
+            ufw)
+                ufw delete allow 80/tcp >/dev/null 2>&1 || true
+                log "已撤回 ufw 临时放行 80/tcp"
+                ;;
+            firewalld)
+                firewall-cmd --remove-port=80/tcp >/dev/null 2>&1 || true
+                log "已撤回 firewalld 临时放行 80/tcp"
+                ;;
+            nft)
+                handles=$(nft -a list chain inet filter script_input 2>/dev/null | grep 'FanoutTemp80' | sed -n 's/.*handle \([0-9]*\).*/\1/p')
+                for h in $handles; do
+                    nft delete rule inet filter script_input handle "$h" >/dev/null 2>&1 || true
+                done
+                log "已撤回 nftables 临时放行 80/tcp"
+                ;;
+            iptables)
+                iptables -D INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1 || true
+                log "已撤回 iptables 临时放行 80/tcp"
+                ;;
+            ip6tables)
+                ip6tables -D INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1 || true
+                log "已撤回 ip6tables 临时放行 80/tcp"
+                ;;
+        esac
+    done < "$FW_FILE"
+    rm -f "$FW_FILE"
+}
+
+main_restore() {
+    had_state=0
+    [ -s "$SERVICES_FILE" ] && had_state=1
+    [ -s "$LEGACY_FILE" ] && had_state=1
+    [ -s "$FW_FILE" ] && had_state=1
+    if [ "$had_state" = "0" ]; then
+        return 0
+    fi
+    tmp="$STATE_DIR/.fanout-80-restore.tmp.$$"
+    : > "$tmp"
+    [ -s "$SERVICES_FILE" ] && cat "$SERVICES_FILE" >> "$tmp" 2>/dev/null
+    [ -s "$LEGACY_FILE" ] && cat "$LEGACY_FILE" >> "$tmp" 2>/dev/null
+    sed 's/[[:space:]]//g' "$tmp" | grep -v '^$' | sort -u > "$tmp.u"
+    mv -f "$tmp.u" "$tmp" 2>/dev/null || true
+    if [ -s "$tmp" ]; then
+        # 有原服务要恢复：先清掉还可能占着 80 端口的残留进程（例如超时遗留的 acme standalone / socat）
+        for pid in $(collect_pids); do
+            kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null || true
         done
         sleep 1
-
-        if command -v fuser >/dev/null 2>&1; then
-            fuser -k -9 80/tcp >/dev/null 2>&1
-            sleep 1
+        for pid in $(collect_pids); do
+            kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+        done
+        n=0
+        while [ "$n" -lt 10 ]; do
+            live=""
+            for pid in $(collect_pids); do
+                kill -0 "$pid" 2>/dev/null && live="$live $pid"
+            done
+            [ -z "$live" ] && break
+            for pid in $live; do
+                kill -KILL "$pid" 2>/dev/null || true
+            done
+            sleep 0.5 2>/dev/null || sleep 1
+            n=$((n + 1))
+        done
+    fi
+    rc=0
+    if [ -s "$tmp" ]; then
+        while IFS= read -r svc; do
+            [ -z "$svc" ] && continue
+            if start_service "$svc"; then
+                log "已恢复服务 $svc"
+            else
+                log "服务 $svc 恢复失败"
+                echo "[restore_80] 服务 $svc 未能恢复运行" >&2
+                rc=1
+            fi
+        done < "$tmp"
+    fi
+    close_firewall_80
+    if [ "$rc" = "0" ]; then
+        rm -f "$SERVICES_FILE" "$LEGACY_FILE" "$tmp"
+    else
+        # 保留待恢复的服务名单，方便面板兜底或再次执行恢复；防火墙临时规则已撤回
+        if [ -s "$tmp" ]; then
+            cp -f "$tmp" "$SERVICES_FILE" 2>/dev/null || cat "$tmp" > "$SERVICES_FILE"
         fi
+        rm -f "$tmp"
     fi
-fi
-EOF
-
-    chmod +x "$HOME/.acme.sh/release_80.sh"
-    cat << 'EOF' > "$HOME/.acme.sh/restore_80.sh"
-#!/bin/bash
-if [[ -f "$HOME/.acme.sh/last_80_occupant.txt" ]]; then
-    occupant=$(cat "$HOME/.acme.sh/last_80_occupant.txt")
-    if [[ -n "$occupant" ]]; then
-        systemctl start "$occupant" >/dev/null 2>&1
+    return "$rc"
+}
+main_restore
+FANOUT_RESTORE_80_EOF
+    chmod +x "$restore_80"
+    # 旧版把钩子写在 $HOME/.acme.sh/release_80.sh / restore_80.sh，已签发域名的 acme 配置里记的仍是那个路径；
+    # 同步一份过去，旧域名自动续期也能用上新逻辑（状态文件统一在 /root/.fanout-80-*）。
+    if [ -d "$HOME/.acme.sh" ]; then
+        cp -f "$release_80" "$HOME/.acme.sh/release_80.sh" 2>/dev/null && chmod +x "$HOME/.acme.sh/release_80.sh" 2>/dev/null || true
+        cp -f "$restore_80" "$HOME/.acme.sh/restore_80.sh" 2>/dev/null && chmod +x "$HOME/.acme.sh/restore_80.sh" 2>/dev/null || true
     fi
-    rm -f "$HOME/.acme.sh/last_80_occupant.txt"
-fi
-# 兜底：已设开机自启却没在跑的 nginx / sing-box 一律拉起（hook 被打断或记录丢失时也不会一直停着）
-for svc in nginx sing-box; do
-    systemctl is-enabled --quiet "$svc" 2>/dev/null && ! systemctl is-active --quiet "$svc" 2>/dev/null && systemctl start "$svc" >/dev/null 2>&1
-done
-exit 0
-EOF
-    chmod +x "$HOME/.acme.sh/restore_80.sh"
     local acme_cmd="$HOME/.acme.sh/acme.sh"
     if [[ ! -f "$acme_cmd" ]]; then
         skyblue "正在安装 acme.sh..."
@@ -2805,28 +3722,31 @@ EOF
     local save_path="/root/cert/${request_domain}"
     mkdir -p "$save_path"
     skyblue "正在为 ${request_domain} 申请证书..."
-    trap '"$HOME/.acme.sh/restore_80.sh" >/dev/null 2>&1; _reset_int_trap; red "已取消，正在恢复 80 端口服务"; exit 130' INT TERM
+    trap '"$restore_80" >/dev/null 2>&1; _reset_int_trap; red "已取消，正在恢复 80 端口服务"; exit 130' INT TERM
     if ! "$acme_cmd" \
         --issue \
         -d "$request_domain" \
         --standalone \
         --httpport 80 \
         --force \
-        --pre-hook "$HOME/.acme.sh/release_80.sh" \
-        --post-hook "$HOME/.acme.sh/restore_80.sh"
+        --pre-hook "$release_80" \
+        --post-hook "$restore_80"
     then
         # 即使失败，也尝试恢复服务
-        "$HOME/.acme.sh/restore_80.sh" >/dev/null 2>&1
+        "$restore_80" >/dev/null 2>&1
         _reset_int_trap
         red "申请失败，请检查 80 端口或域名解析状态！"
         return 1
     fi
+    "$restore_80" >/dev/null 2>&1
     if ! "$acme_cmd" \
         --installcert \
         -d "$request_domain" \
         --key-file "${save_path}/privkey.pem" \
         --fullchain-file "${save_path}/fullchain.pem" \
-        --reloadcmd "systemctl reload nginx >/dev/null 2>&1; systemctl reload sing-box >/dev/null 2>&1; true"
+        --pre-hook "$release_80" \
+        --post-hook "$restore_80" \
+        --reloadcmd "$ACME_RELOAD_CMD"
     then
         _reset_int_trap
         red "证书安装失败！"
@@ -3004,7 +3924,7 @@ issue_cf_dns_cert() {
             --ecc \
             --key-file "${save_path}/privkey.pem" \
             --fullchain-file "${save_path}/fullchain.pem" \
-            --reloadcmd "systemctl reload nginx >/dev/null 2>&1; systemctl reload sing-box >/dev/null 2>&1; true"
+            --reloadcmd "$ACME_RELOAD_CMD"
         then
             if [[ ! -f "${save_path}/fullchain.pem" ||
                   ! -f "${save_path}/privkey.pem" ]]; then
@@ -4129,8 +5049,9 @@ EOF
         elif ! id nginx >/dev/null 2>&1; then
             _nginx_user="www-data"
         fi
-        cat > /etc/nginx/nginx.conf << EOF
-user $_nginx_user;
+        {
+            printf 'user %s;\n' "$_nginx_user"
+            cat << 'EOF'
 worker_processes auto;
 error_log /var/log/nginx/error.log;
 pid /run/nginx.pid;
@@ -4154,13 +5075,14 @@ http {
     include /etc/nginx/conf.d/*.conf;
 }
 EOF
+        } > /etc/nginx/nginx.conf
     fi
 
     # 检查nginx配置语法
     if nginx -t > /dev/null 2>&1; then
         # 刚停掉 nginx 又 pkill 过，reload 一定失败：按运行状态决定
         # reload 还是 start，start 失败要明确报错，不能静默过去。
-        if systemctl is-active --quiet nginx 2>/dev/null || [ -f /run/nginx.pid ]; then
+        if svc_is_active nginx || [ -f /run/nginx.pid ]; then
             if nginx -s reload > /dev/null 2>&1; then
                 green "nginx订阅配置已加载"
             elif start_nginx > /dev/null 2>&1; then
@@ -4502,7 +5424,26 @@ uninstall_singbox() {
                fi
                rm -f "$(fanout_unit_file)" "${FANOUT_UNIT_DIR}/${FANOUT_UNIT}.service" "${FANOUT_INITD_DIR}/${FANOUT_UNIT}"
                fanout_svc_daemon_reload
-               fanout_agent_installed || rm -f "$FANOUT_BIN"
+               if fanout_agent_installed; then
+                   # 被控模式（fanout-agent）依赖本机 sing-box：sing-box 要卸载了，一并停掉并清理服务与单元，
+                   # 否则它会在后台一直运行并报错，成为孤儿进程
+                   yellow "检测到已安装被控模式 fanout-agent，一并停止并清理..."
+                   local _fa_port=""
+                   _fa_port=$(fanout_agent_port 2>/dev/null || true)
+                   fanout_agent_svc stop >/dev/null 2>&1 || true
+                   sleep 1
+                   if fanout_agent_running; then
+                       systemctl kill "$FANOUT_AGENT_UNIT" >/dev/null 2>&1 || true
+                       sleep 1
+                   fi
+                   rm -f "$(fanout_agent_unit_file)" "${FANOUT_UNIT_DIR}/${FANOUT_AGENT_UNIT}.service" "${FANOUT_INITD_DIR}/${FANOUT_AGENT_UNIT}"
+                   fanout_svc_daemon_reload
+                   [ -n "$_fa_port" ] && fanout_agent_fw_remove "$_fa_port" >/dev/null 2>&1 || true
+                   rm -f "$FANOUT_AGENT_PORT_FILE"
+                   rm -f "$FANOUT_BIN" "$FANOUT_BIN.bak"
+               else
+                   rm -f "$FANOUT_BIN"
+               fi
                rm -f "$FANOUT_OLD_MENU"
                fanout_rm_workdir
                rm -f "$FANOUT_NGX" "$FANOUT_LOG_FILE"
@@ -4518,7 +5459,7 @@ uninstall_singbox() {
            rmdir /etc/systemd/system/nginx.service.d 2>/dev/null || true
            systemctl daemon-reload 2>/dev/null || true
            if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
-               systemctl reload nginx 2>/dev/null || true
+               svc_reload_nginx 2>/dev/null || true
            fi
            rm -f /etc/sing-box/sing-box-name.sh
            rm -rf /etc/sing-box/user_manager
@@ -4531,7 +5472,7 @@ uninstall_singbox() {
            rm -f /usr/local/bin/sing-box-subscription.py
            if [ -f /etc/nginx/conf.d/singbox_sub.conf ]; then
                rm -f /etc/nginx/conf.d/singbox_sub.conf
-               command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
+               command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1 && svc_reload_nginx 2>/dev/null
            fi
            if command -v nft >/dev/null 2>&1; then
                nft delete table ip hysteria_nat 2>/dev/null
@@ -4776,7 +5717,7 @@ modify_inbound_uuid() {
     fi
     if [ ! -f "$url_file" ]; then
         red "链接文件不存在：$url_file"
-        systemctl reload sing-box
+        svc_reload_singbox
         sleep 1
         return 1
     fi
@@ -4838,7 +5779,7 @@ modify_inbound_uuid() {
     if [ "$url_updated" -eq 0 ]; then
         yellow "警告：链接文件中未找到用户 ${username}，订阅链接未更新；配置中的 UUID 已修改。"
         echo
-        systemctl reload sing-box
+        svc_reload_singbox
         sleep 2
         read -n 1 -s -r -p "按任意键返回..."
         echo
@@ -4851,7 +5792,7 @@ modify_inbound_uuid() {
     green "新 UUID：${new_uuid}"
     green "==============================================="
     echo
-    systemctl reload sing-box
+    svc_reload_singbox
     sleep 2
     read -n 1 -s -r -p "按任意键返回..."
     echo
@@ -4928,11 +5869,11 @@ modify_reality_domain() {
         refresh_user_subscriptions
     else
         red "错误：对应链接文件不存在：$url_file，链接/订阅未更新（配置已修改）"
-        systemctl reload sing-box
+        svc_reload_singbox
         sleep 1
         return 1
     fi
-    systemctl reload sing-box
+    svc_reload_singbox
     echo
     green "==============================================="
     green " Reality SNI 已修改"
@@ -5122,7 +6063,7 @@ hy2_port_hopping() {
     fi
     update_sub_file
     declare -F refresh_user_subscriptions >/dev/null && refresh_user_subscriptions >/dev/null 2>&1
-    systemctl reload sing-box
+    svc_reload_singbox
     hy2_link=$(cat "$url_file")
     echo
     green "Hysteria2-${inbound_number} 端口跳跃已开启"
@@ -5177,7 +6118,7 @@ disable_hy2_port_hopping() {
         declare -F refresh_user_subscriptions >/dev/null && refresh_user_subscriptions >/dev/null 2>&1
         hy2_link=$(cat "$url_file")
     fi
-    systemctl reload sing-box
+    svc_reload_singbox
     echo
     green "[✔] ${inbound_type}-${inbound_number} 端口跳跃已关闭"
     if [ -n "$hy2_link" ]; then
@@ -5294,7 +6235,7 @@ PY
     fi
     update_sub_file
     declare -F refresh_user_subscriptions >/dev/null && refresh_user_subscriptions >/dev/null 2>&1
-    systemctl reload sing-box
+    svc_reload_singbox
     hy2_link=$(cat "$url_file")
     echo
     green "=================================================="
@@ -5370,7 +6311,7 @@ PY
         declare -F refresh_user_subscriptions >/dev/null && refresh_user_subscriptions >/dev/null 2>&1
         hy2_link=$(cat "$url_file")
     fi
-    systemctl reload sing-box
+    svc_reload_singbox
     echo
     green "=================================================="
     green "${inbound_type}-${inbound_number} Hysteria2 混淆已关闭"
@@ -5542,11 +6483,7 @@ echo -e " $idx. \033[33m$conf\033[0m \033[36m[$domain]\033[0m"
                         
                         echo -e "\033[1;33m正在验证并重载 Nginx 配置...\033[0m"
                         if nginx -t > /dev/null 2>&1; then
-                            if command_exists rc-service 2>/dev/null; then
-                                rc-service nginx reload
-                            else 
-                                systemctl reload nginx
-                            fi
+                            svc_reload_nginx
                             green "Nginx 已自动重载！"
                         else
                             red "错误：Nginx 配置检查失败，请手动排查！"
@@ -5574,11 +6511,7 @@ echo -e " $idx. \033[33m$conf\033[0m \033[36m[$domain]\033[0m"
 
                 echo -e "\033[1;33m正在验证 Nginx 配置...\033[0m"
                 if nginx -t > /dev/null 2>&1; then
-                    if command_exists rc-service 2>/dev/null; then
-                        rc-service nginx reload
-                    else 
-                        systemctl reload nginx
-                    fi
+                    svc_reload_nginx
                     green "Nginx 配置正常，已自动重载！"
                 else
                     red "错误：Nginx 配置语法检查失败，请手动排查！"
@@ -6637,7 +7570,7 @@ enable_ws_argo() {
     fi
     echo "$argo_url" >> "$url_file"
     update_sub_file
-	systemctl reload sing-box
+	svc_reload_singbox
     green "============================================"
     green "Cloudflare Tunnel 添加成功！"
     green "入站：${inbound_type}-${inbound_number}"
@@ -6999,7 +7932,7 @@ qt_reset_credentials() {
         '.inbounds[0].users[0].uuid = $u | .inbounds[0].transport.path = $p' \
         "$config_file" > "${config_file}.tmp" && mv -f "${config_file}.tmp" "$config_file" || {
         red "重置失败"; rm -f "${config_file}.tmp"; return 1; }
-    systemctl reload sing-box 2>/dev/null || systemctl restart sing-box
+    svc_reload_singbox 2>/dev/null || svc_restart_singbox
     green "新 UUID：${new_uuid}"
     green "新路径：${new_path}"
     name=$(qt_name "$inbound_type" "$inbound_number")
@@ -7131,7 +8064,7 @@ qt_switch_protocol() {
     : > "$URL_DIR/${new_type}-${new_number}.txt"
     update_sub_file
     refresh_user_subscriptions >/dev/null 2>&1
-    systemctl reload sing-box 2>/dev/null || systemctl restart sing-box
+    svc_reload_singbox 2>/dev/null || svc_restart_singbox
     sleep 1
     green "已切换为 ${new_type}（端口、UUID、路径、用户不变）"
     QT_SWITCH_CONFIG="$new_config"; QT_SWITCH_TYPE="$new_type"; QT_SWITCH_NUMBER="$new_number"
@@ -7200,7 +8133,7 @@ EOF2
     add_v2ray_api_user "vmess-ws-user${inbound_number}"
     mkdir -p "$QT_DIR" && : > "${QT_DIR}/${inbound_type}-${inbound_number}.dedicated"
     : > "$URL_DIR/${inbound_type}-${inbound_number}.txt"
-    systemctl reload sing-box 2>/dev/null || systemctl restart sing-box
+    svc_reload_singbox 2>/dev/null || svc_restart_singbox
     sleep 2
     qt_start "$config_file" "$inbound_type" "$inbound_number"
     green "之后可在 9.添加删除节点 → 临时隧道 → 7.临时隧道管理 中启停/重置，6 可切换 VMess / VLESS"
@@ -7326,7 +8259,7 @@ modify_inbound_port() {
     fi
     if ! update_url_file_port "$URL_DIR/${inbound_type}-${inbound_number}.txt" "$old_port" "$new_port"; then
         red "错误：链接文件不存在或更新失败，链接/订阅未更新（端口配置已修改）"
-        if ! systemctl reload sing-box; then
+        if ! svc_reload_singbox; then
             red "端口已修改，但 sing-box 重载失败，请检查配置"
         fi
         sleep 1
@@ -7334,7 +8267,7 @@ modify_inbound_port() {
     fi
     update_sub_file
     refresh_user_subscriptions
-    if ! systemctl reload sing-box; then
+    if ! svc_reload_singbox; then
         red "端口已修改，但 sing-box 重载失败，请检查配置"
         sleep 1
         return 1
@@ -7630,7 +8563,7 @@ NGINX_EOF
         sleep 2
         return 1
     fi
-    systemctl restart nginx >/dev/null 2>&1
+    svc_restart_nginx >/dev/null 2>&1
 fi
 # ==========================================================
 cat > "$SUB_SERVICE" <<'PY_EOF'
@@ -7904,6 +8837,7 @@ import secrets
 import string
 import subprocess
 import copy
+import shutil
 import urllib.parse
 import ipaddress
 
@@ -8354,20 +9288,31 @@ proxy_cache_bypass 1;
         raise RuntimeError("Nginx 配置语法检查失败，已回滚本次添加")
 
 if not central_mode:
-    result = subprocess.run(
-        ["systemctl", "reload-or-restart", "nginx"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL
-    )
-    if result.returncode != 0:
+    # systemd / OpenRC 自动分流：Alpine 没有 systemctl，硬编码会直接抛 FileNotFoundError
+    _nginx_cmds = []
+    if shutil.which("systemctl"):
+        _nginx_cmds.append(["systemctl", "reload-or-restart", "nginx"])
+    if shutil.which("rc-service"):
+        _nginx_cmds.append(["rc-service", "nginx", "reload"])
+        _nginx_cmds.append(["rc-service", "nginx", "restart"])
+    _result = None
+    for _cmd in _nginx_cmds:
+        _result = subprocess.run(
+            _cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
+        if _result.returncode == 0:
+            break
+    if _result is None or _result.returncode != 0:
         rollback_user()
         raise RuntimeError("Nginx reload 失败，已回滚本次添加")
 PY
 local result=$?
 if [ "$result" -eq 0 ]; then
     if [[ -n "$central_mode" ]]; then
-    if systemctl is-active --quiet sing-box; then
-        systemctl reload sing-box > /dev/null 2>&1 || true
+    if svc_is_active sing-box; then
+        svc_reload_singbox > /dev/null 2>&1 || true
     fi
     echo "CENTRAL_USER_OK"
     echo "NODE_BEGIN"
@@ -8386,8 +9331,8 @@ current_domain=$(grep -iE '^\s*server_name\s+' "$NGINX_MAIN_CONF" 2>/dev/null | 
 current_port=$(grep -iE '^\s*listen\s+' "$NGINX_MAIN_CONF" 2>/dev/null | head -n 1 | awk '{print $2}' | tr -d ';')
 
 # P2-11：先重载，失败则报错返回，不报“用户创建成功”。
-if systemctl is-active --quiet sing-box; then
-    if ! systemctl reload sing-box >/dev/null 2>&1; then
+if svc_is_active sing-box; then
+    if ! svc_reload_singbox >/dev/null 2>&1; then
         red "用户创建失败：sing-box 重载失败，配置未生效"
         sleep 2
         return 1
@@ -8572,7 +9517,7 @@ EOF
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file
-    systemctl reload sing-box
+    svc_reload_singbox
 	green "--------------------------------------------------"
     green " 节点链接: "
     green "$url"
@@ -8641,7 +9586,7 @@ EOF
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file
-    systemctl reload sing-box
+    svc_reload_singbox
 	green "--------------------------------------------------"
     green " 节点链接: "
     green "$url"
@@ -8707,7 +9652,7 @@ EOF
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file
-    systemctl reload sing-box
+    svc_reload_singbox
 	green "--------------------------------------------------"
     green " 节点链接: "
     green "$url"
@@ -8772,7 +9717,7 @@ EOF
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file
-    systemctl reload sing-box
+    svc_reload_singbox
 	green "--------------------------------------------------"
     green " 节点链接: "
     green "$url"
@@ -8838,7 +9783,7 @@ EOF
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file
-    systemctl reload sing-box
+    svc_reload_singbox
 	green "--------------------------------------------------"
     green " 节点链接: "
     green "$url"
@@ -8910,7 +9855,7 @@ EOF
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file
-    systemctl reload sing-box
+    svc_reload_singbox
 	green "--------------------------------------------------"
     green " 节点链接: "
     green "$url"
@@ -8951,7 +9896,7 @@ EOF
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file
-    systemctl reload sing-box
+    svc_reload_singbox
 	green "--------------------------------------------------"
     green " 节点链接: "
     green "$url"
@@ -9012,7 +9957,7 @@ EOF
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file
-    systemctl reload sing-box
+    svc_reload_singbox
 	green "--------------------------------------------------"
     green " 节点链接: "
     green "$url"
@@ -9072,7 +10017,7 @@ EOF
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
     update_sub_file
-    systemctl reload sing-box
+    svc_reload_singbox
     green "--------------------------------------------------"
     green " 节点链接: "
     green "$url"
@@ -9127,7 +10072,7 @@ EOF
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
     update_sub_file
-    systemctl reload sing-box
+    svc_reload_singbox
     green "--------------------------------------------------"
     green " 节点链接: "
     green "$url"
@@ -9174,7 +10119,7 @@ EOF
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file
-    systemctl reload sing-box
+    svc_reload_singbox
 	green "--------------------------------------------------"
     green " 节点链接: "
     green "$url"
@@ -9234,7 +10179,7 @@ EOF
       echo "$NAIVE_H3_URL"
     } > "$url_file" 
 	update_sub_file
-    systemctl reload sing-box
+    svc_reload_singbox
 	green "--------------------------------------------------"
     green "节点链接："
 	green  "$NAIVE_H2_URL"
@@ -9297,7 +10242,7 @@ EOF
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file" 
     update_sub_file
-    systemctl reload sing-box
+    svc_reload_singbox
 	green "--------------------------------------------------"
     green " 节点链接: "
     green "$url"
@@ -9359,7 +10304,7 @@ EOF
     url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
     update_sub_file
-    systemctl reload sing-box
+    svc_reload_singbox
 	green "--------------------------------------------------"
     green " 节点链接: "
     green "$url"
@@ -9722,10 +10667,11 @@ speed_limit_write_sync_py() {
 # 根据 speed_limits.json 生成 /etc/sing-box/conf/00-limiter.json：
 # 限速用户先进入 bandwidth-limiter，再在其内部 route 中执行与外层相同的分流规则，
 # 因此同一用户名的限速和分流同时生效。
-import copy, glob, json, os, shutil, subprocess, sys
+import copy, fcntl, glob, json, os, shutil, subprocess, sys
 
 CONF_DIR = os.environ.get("SB_CONF_DIR", "/etc/sing-box/conf")
 STORE = os.environ.get("SB_SPEED_STORE", "/etc/sing-box/user_manager/speed_limits.json")
+LIMITS = os.environ.get("SB_USER_LIMITS", "/etc/sing-box/user_manager/user_limits.json")
 SB_BIN = os.environ.get("SB_BIN", "/etc/sing-box/sing-box")
 OUT = os.path.join(CONF_DIR, "00-limiter.json")
 TAG = "limit-users"
@@ -9743,14 +10689,48 @@ def build():
     store = load(STORE) or {}
     users = store.get("users", {}) if isinstance(store, dict) else {}
     users = {k: v for k, v in users.items() if isinstance(v, dict) and v.get("speed")}
+    # IP 受限用户也进 limiter（占位速度 10000MB 实际不限速）：面板靠
+    # clash_api 的 matched rule 带出的用户名认连接、踢超限 IP。
+    limits = load(LIMITS) or {}
+    for k, v in (limits.get("users", {}) if isinstance(limits, dict) else {}).items():
+        if isinstance(v, dict) and int(v.get("ip_limit") or 0) > 0 and k not in users:
+            users[k] = {"speed": "10000MB", "mode": "bidirectional"}
+    # 节点 IP 限制：受限节点上的全部用户也要进占位名单，否则没设
+    # 用户级限制的人 matched rule 里没有用户名，节点级判定认不出来。
+    node_limits = limits.get("nodes", {}) if isinstance(limits, dict) else {}
+    if isinstance(node_limits, dict):
+        for fname, limit in node_limits.items():
+            if int(limit or 0) <= 0:
+                continue
+            doc = load(os.path.join(CONF_DIR, fname))
+            if not isinstance(doc, dict):
+                continue
+            for ib in doc.get("inbounds") or []:
+                if not isinstance(ib, dict):
+                    continue
+                for u in ib.get("users") or []:
+                    if not isinstance(u, dict):
+                        continue
+                    name = u.get("name") or u.get("username")
+                    if name and name not in users:
+                        users[name] = {"speed": "10000MB", "mode": "bidirectional"}
     if not users:
         return None
     rules, final = [], ""
+    known, direct = set(), ""
     for fn in sorted(glob.glob(os.path.join(CONF_DIR, "*.json"))):
         if os.path.abspath(fn) == os.path.abspath(OUT):
             continue
         data = load(fn)
-        if not isinstance(data, dict) or not isinstance(data.get("route"), dict):
+        if not isinstance(data, dict):
+            continue
+        for key in ("outbounds", "endpoints"):
+            for o in data.get(key) or []:
+                if isinstance(o, dict) and o.get("tag") and o.get("tag") != TAG:
+                    known.add(o["tag"])
+                    if not direct and o.get("type") == "direct":
+                        direct = o["tag"]
+        if not isinstance(data.get("route"), dict):
             continue
         r = data["route"]
         for rule in r.get("rules", []) or []:
@@ -9761,6 +10741,10 @@ def build():
             rules.append(copy.deepcopy(rule))
         if r.get("final"):
             final = r["final"]
+    # 出口已不在目录里（停了 / 删了）的规则丢掉，不给 limit-users 留悬空依赖
+    rules = [x for x in rules if not x.get("outbound") or x["outbound"] in known]
+    if not final or final not in known:
+        final = direct or "direct"
     names = sorted(users)
     return {
         "outbounds": [{
@@ -9773,16 +10757,32 @@ def build():
                 "mode": users[n].get("mode", "bidirectional"),
                 "speed": users[n]["speed"],
             } for n in names],
-            "route": {"rules": rules, "final": final or "direct"},
+            "route": {"rules": rules, "final": final},
         }],
-        "route": {"rules": [
-            {"auth_user": names, "action": "sniff"},
-            {"auth_user": names, "outbound": TAG},
+        # 每用户一条 route 规则：matched rule 带出用户名，IP 限制靠它认连接
+        "route": {"rules": [{"auth_user": names, "action": "sniff"}] + [
+            {"auth_user": [n], "outbound": TAG} for n in names
         ]},
     }
 
 
 def main():
+    # 与 Go 的 syncLimiterFile 用同一个锁文件互斥（flock，跨进程）。
+    # 以前两边各写各的 00-limiter.json，并发时会互相覆盖。
+    lock_path = os.path.join(CONF_DIR, ".limiter.lock")
+    lock_f = open(lock_path, "a")
+    try:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        _main_locked()
+    finally:
+        try:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        lock_f.close()
+
+
+def _main_locked():
     cfg = build()
     bak = OUT + ".bak"
     had_old = os.path.exists(OUT)
@@ -9792,9 +10792,13 @@ def main():
         if had_old:
             os.remove(OUT)
     else:
-        with open(OUT + ".tmp", "w", encoding="utf-8") as f:
+        # 临时文件名带 pid：固定 .tmp 会被并发的另一份写入截断/覆盖；
+        # 用 O_EXCL + 0600 建文件，不给同机其他用户留读/预置符号链接的窗口。
+        tmp = OUT + ".tmp.%d" % os.getpid()
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.replace(OUT + ".tmp", OUT)
+        os.replace(tmp, OUT)
     if cfg is not None and os.path.exists(SB_BIN) and "--no-check" not in sys.argv:
         p = subprocess.run([SB_BIN, "check", "-C", CONF_DIR], capture_output=True, text=True)
         if p.returncode != 0:
@@ -9948,7 +10952,7 @@ speed_limit_apply() {
         read -rp "按回车返回..." _
         return 1
     fi
-    systemctl reload sing-box
+    svc_reload_singbox
     return 0
 }
 
@@ -10448,9 +11452,9 @@ PY
         if [ -f "$readd_backup/$old_username.conf" ]; then
             cp -a "$readd_backup/$old_username.conf" "/etc/nginx/conf.d/singbox_users/" 2>/dev/null
         fi
-        systemctl reload sing-box >/dev/null 2>&1 || red "警告：恢复后 sing-box 重载失败，请手动检查"
+        svc_reload_singbox >/dev/null 2>&1 || red "警告：恢复后 sing-box 重载失败，请手动检查"
         if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
-            systemctl reload nginx >/dev/null 2>&1 || red "警告：恢复后 nginx 重载失败，请手动检查"
+            svc_reload_nginx >/dev/null 2>&1 || red "警告：恢复后 nginx 重载失败，请手动检查"
         fi
         rm -rf "$readd_backup"
         red "已恢复原用户（原协议集合），请检查后重试"
@@ -10717,7 +11721,7 @@ delete_inbound() {
     rm -f "$url_file"
     update_sub_file
     refresh_user_subscriptions
-    systemctl reload sing-box
+    svc_reload_singbox
     green "==============================================="
     green " 入站已移除：${inbound_type}-${inbound_number}"
     green "==============================================="
@@ -10930,10 +11934,10 @@ PY
     if [ "$result" -ne 0 ]; then
         red "删除用户失败（已尝试回滚；若仍有残留请手动检查配置与用户目录）"
         # P2-9：失败后也要重载，让运行态与文件一致。
-        systemctl reload sing-box >/dev/null 2>&1 || red "警告：sing-box 重载失败，请手动检查"
+        svc_reload_singbox >/dev/null 2>&1 || red "警告：sing-box 重载失败，请手动检查"
         if command -v nginx >/dev/null 2>&1; then
             if nginx -t >/dev/null 2>&1; then
-                systemctl reload nginx >/dev/null 2>&1 || red "警告：nginx 重载失败，请手动检查"
+                svc_reload_nginx >/dev/null 2>&1 || red "警告：nginx 重载失败，请手动检查"
             else
                 red "警告：nginx 配置检查失败，未重载 nginx，请手动检查"
             fi
@@ -10948,10 +11952,10 @@ PY
         reset_v2ray_api_user_stats "$username"
         rm -rf "/etc/sing-box/user_manager/disabled_users/$username"
     fi
-    systemctl reload sing-box >/dev/null 2>&1
+    svc_reload_singbox >/dev/null 2>&1
     if command -v nginx >/dev/null 2>&1; then
         if nginx -t >/dev/null 2>&1; then
-            systemctl reload nginx >/dev/null 2>&1
+            svc_reload_nginx >/dev/null 2>&1
         fi
     fi
 	if [[ "${SB_LOAD_ONLY:-0}" != "1" ]]; then
@@ -11010,11 +12014,16 @@ sb_sibling_url() {
 # $1 下载地址  $2=1 时没装就不装。返回 0 已更新 / 2 已是最新 / 1 失败（旧版保留）/ 3 未安装
 sb_update_traffic_script() {
     local url="$1" only_installed="${2:-0}" f="/etc/sing-box/sing-box-name.sh"
-    local bak="${f}.bak"
+    local bak="${f}.bak" had_old=0
     if [ "$only_installed" = 1 ] && [ ! -f "$f" ]; then
         return 3
     fi
-    [ -f "$f" ] && cp -f "$f" "$bak" 2>/dev/null
+    if [ -f "$f" ]; then
+        had_old=1
+        cp -f "$f" "$bak" 2>/dev/null
+    else
+        rm -f "$bak"
+    fi
     if ! verified_download "$url" "${f}.tmp" ""; then
         rm -f "${f}.tmp"
         SB_TRAFFIC_ERR="下载失败"
@@ -11035,9 +12044,15 @@ sb_update_traffic_script() {
     if bash "$f" --init >/dev/null 2>&1 </dev/null; then
         return 0
     fi
-    [ -f "$bak" ] && mv -f "$bak" "$f"
-    chmod 700 "$f" 2>/dev/null
-    SB_TRAFFIC_ERR="--init 失败，已恢复旧版本"
+    if [ "$had_old" = 1 ] && [ -f "$bak" ]; then
+        mv -f "$bak" "$f"
+        chmod 700 "$f" 2>/dev/null
+        SB_TRAFFIC_ERR="--init 失败，已恢复旧版本"
+    else
+        # 首次下载（没有旧版可回滚）：删掉 --init 失败的坏文件，不再误报“已恢复旧版本”
+        rm -f "$f" "$bak"
+        SB_TRAFFIC_ERR="--init 失败，已删除新文件"
+    fi
     return 1
 }
 
@@ -11088,7 +12103,7 @@ update_script() {
         *) case "$SB_TRAFFIC_ERR" in
                下载失败) yellow "流量统计脚本更新失败，保留旧版本" ;;
                语法*) yellow "流量统计脚本语法校验未通过，保留旧版本" ;;
-               *) red "流量统计脚本 --init 失败，已恢复旧版本" ;;
+               *) red "流量统计脚本 ${SB_TRAFFIC_ERR:-更新失败}" ;;
            esac ;;
     esac
     green "\n脚本已更新！"
@@ -14241,11 +15256,8 @@ _set_cloudflared_edge_ip() {
     # 再试 rc-service；只有两者都不可用/都失败时才回滚。原来只走
     # systemctl，OpenRC 系统上切换 Tunnel 连接 IP 必然失败回滚。
     local _reloaded=0
-    if command_exists systemctl; then
-        systemctl reload sing-box 2>/dev/null && _reloaded=1
-    fi
-    if [ "$_reloaded" = 0 ] && command -v rc-service >/dev/null 2>&1; then
-        rc-service sing-box reload 2>/dev/null && _reloaded=1
+    if svc_reload_singbox; then
+        _reloaded=1
     fi
     if [ "$_reloaded" = 1 ]; then
         green "隧道连接 IP 已切换为：${label}"
@@ -14254,12 +15266,8 @@ _set_cloudflared_edge_ip() {
     fi
     red "隧道连接 IP 切换失败（重载失败，已回滚原配置）"
     mv -f "$bak" "$cf_file"
-    # 回滚后把运行中的服务重载回旧配置，同样先 systemctl 再 rc-service。
-    if command_exists systemctl; then
-        systemctl reload sing-box >/dev/null 2>&1 || true
-    elif command -v rc-service >/dev/null 2>&1; then
-        rc-service sing-box reload >/dev/null 2>&1 || true
-    fi
+    # 回滚后把运行中的服务重载回旧配置（systemd / OpenRC 自动分流）。
+    svc_reload_singbox >/dev/null 2>&1 || true
     rm -f "$tmp"
     return 1
 }
@@ -14293,28 +15301,16 @@ manage_singbox() {
     case "${choice}" in
         1) start_singbox ;;  
         2) stop_singbox ;;
-		3) if command_exists systemctl; then
-		       if [ -x /etc/sing-box/sing-box ] && ! /etc/sing-box/sing-box check -C /etc/sing-box/conf >/dev/null 2>&1; then
-		           red "配置校验失败，未重载 sing-box"
-		       elif ! systemctl reload sing-box; then
-		           red "重载 sing-box 失败（systemctl reload 返回非零）"
-		       elif ! systemctl is-active --quiet sing-box; then
-		           red "重载后 sing-box 未处于运行状态"
-		       else
-		           green "重载完成"
-		       fi
-		   elif command -v rc-service >/dev/null 2>&1; then
-		       if [ -x /etc/sing-box/sing-box ] && ! /etc/sing-box/sing-box check -C /etc/sing-box/conf >/dev/null 2>&1; then
-		           red "配置校验失败，未重载 sing-box"
-		       elif ! rc-service sing-box reload; then
-		           red "重载 sing-box 失败（rc-service reload 返回非零）"
-		       elif ! rc-service sing-box status >/dev/null 2>&1; then
-		           red "重载后 sing-box 未处于运行状态"
-		       else
-		           green "重载完成"
-		       fi
-		   else
+		3) if ! command_exists systemctl && ! command -v rc-service >/dev/null 2>&1; then
 		       red "没有 systemd / OpenRC，无法重载 sing-box"
+		   elif [ -x /etc/sing-box/sing-box ] && ! /etc/sing-box/sing-box check -C /etc/sing-box/conf >/dev/null 2>&1; then
+		       red "配置校验失败，未重载 sing-box"
+		   elif ! svc_reload_singbox; then
+		       red "重载 sing-box 失败（systemctl/rc-service reload 返回非零）"
+		   elif ! svc_is_active sing-box; then
+		       red "重载后 sing-box 未处于运行状态"
+		   else
+		       green "重载完成"
 		   fi
 			;;
         s|S) read -rp "确定要重启 sing-box 服务吗？输入 y 确认: " confirm
@@ -14491,17 +15487,15 @@ check_nodes() {
         red "订阅服务未配置或订阅已关闭"
     fi
     echo
-    if command -v systemctl >/dev/null 2>&1; then
-        if systemctl is-active --quiet sing-box; then
-            green "sing-box 服务：运行中"
-        else
-            red "sing-box 服务：未运行"
-        fi
-        if systemctl is-active --quiet nginx; then
-            green "nginx 服务：运行中"
-        else
-            red "nginx 服务：未运行"
-        fi
+    if svc_is_active sing-box; then
+        green "sing-box 服务：运行中"
+    else
+        red "sing-box 服务：未运行"
+    fi
+    if svc_is_active nginx; then
+        green "nginx 服务：运行中"
+    else
+        red "nginx 服务：未运行"
     fi
     local _lp
     for _lp in $(jq -r '.inbounds[0].listen_port // empty' /etc/sing-box/conf/*.json 2>/dev/null | sort -u); do
@@ -14609,7 +15603,7 @@ warp_manage() {
             if jq --argjson r_idx "$target_rule_idx" --arg new_out "$selected_out" \
                 '.route.rules[$r_idx].outbound = $new_out' \
                 "$route_file" > "${route_file}.tmp" && mv "${route_file}.tmp" "$route_file" &&
-               systemctl reload sing-box; then
+               svc_reload_singbox; then
                 green "\n成功将该规则的出站修改为：${purple}${selected_out}${re}"
             else
                 red "切换出站失败（配置写入或重载失败）"
@@ -15818,7 +16812,7 @@ fanout_clean_singbox_conf() {
     [ -x "$sb" ] || return 0
     if "$sb" check -C "$FANOUT_SINGBOX_CONF" >/dev/null 2>&1; then
         if fanout_is_systemd && systemctl is-active --quiet sing-box 2>/dev/null; then
-            systemctl reload sing-box >/dev/null 2>&1
+            svc_reload_singbox >/dev/null 2>&1
         elif command -v rc-service >/dev/null 2>&1 && rc-service sing-box status >/dev/null 2>&1; then
             rc-service sing-box reload >/dev/null 2>&1
         fi
@@ -16688,7 +17682,7 @@ add_rule_menu() {
             .route.rules = [$new_r] + (.route.rules | map(select(. != $new_r)))
         ' "$route_file" > "${route_file}.tmp" && mv "${route_file}.tmp" "$route_file"
 
-        systemctl reload sing-box
+        svc_reload_singbox
         green "\n✅ 规则 '${rule_tag}' 已成功设置为：[ 🚫 拦截 UDP 强制 TCP ]！"
         sleep 2; warp_manage
         return
@@ -16702,7 +17696,7 @@ add_rule_menu() {
             .route.rules += [{"auth_user": [$inb], "rule_set": [$tag], "outbound": $out}]
         end
     ' "$route_file" > "${route_file}.tmp" && mv "${route_file}.tmp" "$route_file"
-    systemctl reload sing-box
+    svc_reload_singbox
     green "\n预设规则 '${rule_tag}' 已添加！\n生效用户: [ ${selected_inbound_name} ]\n出站线路: [ ${selected_out} ]"
     sleep 2; warp_manage
 }
@@ -16745,7 +17739,7 @@ add_custom_domain_rule() {
                 .route.rules = [$new_r] + (.route.rules | map(select(. != $new_r)))
             ' "$route_file" > "${route_file}.tmp" && mv "${route_file}.tmp" "$route_file"
         fi
-        systemctl reload sing-box
+        svc_reload_singbox
         green "\n✅ 规则 [ $custom_input ] 已成功设置为：[ 🚫 拦截 UDP 强制 TCP ]！"
         echo -e "   - 生效用户: [ ${skyblue}${selected_inbound_name}${re} ]"
         sleep 2
@@ -16781,7 +17775,7 @@ add_custom_domain_rule() {
             end
         ' "$route_file" > "${route_file}.tmp" && mv "${route_file}.tmp" "$route_file"
     fi
-    systemctl reload sing-box
+    svc_reload_singbox
     green "\n✅ 规则 [ $custom_input ] 已成功添加！"
     echo -e "   - 生效用户: [ ${skyblue}${selected_inbound_name}${re} ]"
     echo -e "   - 出站线路: [ ${purple}${selected_out}${re} ]"
@@ -16820,7 +17814,7 @@ set_global_outbound() {
     else
         jq -n --arg o "$selected_out" '{route: {final: $o, rules: [{"ip_is_private": true, "outbound": "direct"}]}}' > "$route_file"
     fi
-    systemctl reload sing-box
+    svc_reload_singbox
     green "\n已安全设置全局代理出站：${purple}${selected_out}${re}"
     yellow "✅ 所有外网流量将通过 ${selected_out} 转发。"
     yellow "✅ 局域网及 SSH 连接已自动绕过代理 (直连)，防止断网。"
@@ -16888,7 +17882,7 @@ EOF
   ]
 }
 EOF
-    systemctl reload sing-box
+    svc_reload_singbox
     green "\n已恢复服务器原IP出站，所有流量走 direct。\n"
     sleep 2; warp_manage
 }
@@ -17047,7 +18041,7 @@ add_socks5_proxy() {
            mv "${outbound_file}.tmp" "$outbound_file"
 
     fi
-    systemctl reload sing-box
+    svc_reload_singbox
     green "\n代理出站 '${tag}' 已成功添加！"
     sleep 1.5
     warp_manage
@@ -17163,7 +18157,7 @@ delete_socks5_proxy() {
             end
         ' "$route_file" > "${route_file}.tmp" && mv "${route_file}.tmp" "$route_file"
 
-        systemctl reload sing-box
+        svc_reload_singbox
         green "\n✅ 代理出站 '${tag}' 及其绑定的分流规则已彻底删除！"
         sleep 1.5
         delete_socks5_proxy
@@ -17216,7 +18210,7 @@ delete_rule_menu() {
     local index=$((del_input - 1))
     jq --argjson idx "$index" 'del(.route.rules[$idx])' "$route_file" > "${route_file}.tmp" && mv "${route_file}.tmp" "$route_file"
     
-    systemctl reload sing-box
+    svc_reload_singbox
     green "第 ${del_input} 条分流规则已成功删除！"
     sleep 1.5
     warp_manage
@@ -17831,8 +18825,8 @@ FJEOF
     allow_port "${hp}/tcp" >/dev/null 2>&1
     cf_port_warn "$new_domain" "$hp"
     rm -f "${FJ_NGX}.bak"
-    if systemctl is-active --quiet nginx 2>/dev/null; then
-        systemctl reload nginx
+    if svc_is_active nginx; then
+        svc_reload_nginx
     else
         systemctl enable --now nginx >/dev/null 2>&1
     fi
@@ -17860,7 +18854,7 @@ fj_remove_domain() {
     reading "确定移除域名 $(fj_domain)，恢复 IP:端口 访问？(y/n): " yn
     [[ "$yn" =~ ^[Yy]$ ]] || { yellow "已取消"; return 0; }
     rm -f "$FJ_NGX"
-    nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
+    nginx -t >/dev/null 2>&1 && svc_reload_nginx 2>/dev/null
     fj_ini_del server HTTP_ADDR
     fj_ini_del server DOMAIN
     fj_ini_del server SSH_DOMAIN
@@ -17893,7 +18887,7 @@ fj_change_port() {
     sed -i -E "s#^([[:space:]]*ROOT_URL[[:space:]]*=[[:space:]]*https?://[^/:]+):${old}/#\1:${port}/#" "$FJ_CONF"
     if [ -f "$FJ_NGX" ]; then
         sed -i -E "s#proxy_pass http://127\.0\.0\.1:[0-9]+;#proxy_pass http://127.0.0.1:${port};#" "$FJ_NGX"
-        nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
+        nginx -t >/dev/null 2>&1 && svc_reload_nginx 2>/dev/null
     fi
     systemctl restart forgejo
     green "端口已改为 ${port}"
@@ -17911,7 +18905,7 @@ fj_uninstall() {
     systemctl daemon-reload
     if [ -f "$FJ_NGX" ]; then
         rm -f "$FJ_NGX"
-        nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
+        nginx -t >/dev/null 2>&1 && svc_reload_nginx 2>/dev/null
     fi
     if [[ "$keep" =~ ^[Yy]$ ]]; then
         rm -rf "$FJ_DATA" /etc/forgejo
@@ -18104,7 +19098,7 @@ ensure_placeholder_users() {
         fi
         rm -f "$t"
     done
-    [ "$changed" = 1 ] && systemctl reload sing-box >/dev/null 2>&1
+    [ "$changed" = 1 ] && svc_reload_singbox >/dev/null 2>&1
     return 0
 }
 # 命令行入口：sb update-all [--url 地址]（面板「常用命令 → 更新脚本」用，不问任何问题）

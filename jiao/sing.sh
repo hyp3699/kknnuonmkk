@@ -12,6 +12,41 @@ YELLOW="\033[1;33m"
 PURPLE="\033[1;35m"
 BLUE="\033[1;34m"
 RESET="\033[0m"
+
+# 服务管理：systemd / OpenRC 自动分流（Alpine 没有 systemctl，走 rc-service）
+svc_is_systemd() {
+    command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]
+}
+svc_stop_singbox() {
+    if svc_is_systemd; then
+        systemctl stop sing-box 2>/dev/null
+    elif command -v rc-service >/dev/null 2>&1; then
+        rc-service sing-box stop 2>/dev/null
+    fi
+}
+svc_start_singbox() {
+    if svc_is_systemd; then
+        systemctl start sing-box 2>/dev/null
+    elif command -v rc-service >/dev/null 2>&1; then
+        rc-service sing-box start 2>/dev/null
+    fi
+}
+svc_restart_singbox() {
+    if svc_is_systemd; then
+        systemctl restart sing-box 2>/dev/null
+    elif command -v rc-service >/dev/null 2>&1; then
+        rc-service sing-box restart 2>/dev/null
+    fi
+}
+svc_singbox_active() {
+    if svc_is_systemd; then
+        systemctl is-active --quiet sing-box 2>/dev/null && return 0
+    fi
+    if command -v rc-service >/dev/null 2>&1; then
+        rc-service sing-box status >/dev/null 2>&1 && return 0
+    fi
+    return 1
+}
 # 搜索二进制文件逻辑
 scan_bins() {
     SB_BIN=""
@@ -199,9 +234,18 @@ update_sb() {
             rm -rf "$tmp"
             return 1
         fi
-        [ -f "$SB_BIN" ] && cp "$SB_BIN" "$SB_BIN.bak" 2>/dev/null
-        if ! cp "$tmp"/sing-box*/sing-box "$SB_BIN"; then
+        [ -f "$SB_BIN" ] && cp -f "$SB_BIN" "$SB_BIN.bak" 2>/dev/null
+        local was_active=0
+        svc_singbox_active && was_active=1
+        echo -e "${BLUE}▶ 正在停止 sing-box...${RESET}"
+        svc_stop_singbox
+        # 运行中的可执行文件不能直接用 cp 覆盖（Text file busy）：先 stop，
+        # 再用 install 装到同目录临时文件后 mv 原子替换。
+        local _sb_new="${SB_BIN}.new.$$"
+        if ! install -m 755 "$tmp"/sing-box*/sing-box "$_sb_new" || ! mv -f "$_sb_new" "$SB_BIN"; then
+            rm -f "$_sb_new"
             echo -e "${RED}❌ 替换 sing-box 失败。${RESET}"
+            [ "$was_active" = 1 ] && svc_start_singbox
             rm -rf "$tmp"
             return 1
         fi
@@ -213,13 +257,14 @@ update_sb() {
                 mv -f "$SB_BIN.bak" "$SB_BIN"
                 chmod +x "$SB_BIN"
             fi
+            [ "$was_active" = 1 ] && svc_start_singbox
             rm -rf "$tmp"
             return 1
         fi
         rm -f "$SB_BIN.bak" 2>/dev/null
-        systemctl restart sing-box 2>/dev/null
+        svc_restart_singbox
         sleep 1
-        if systemctl is-active --quiet sing-box; then
+        if svc_singbox_active; then
             echo -e "${GREEN}✅ 官方版本更新成功，sing-box 已正常运行!${RESET}"
         else
             echo -e "${RED}❌ sing-box 更新后没有正常运行，请检查日志。${RESET}"
@@ -280,11 +325,12 @@ update_xhttp_v2rayapi() {
     fi
 
     echo -e "${BLUE}▶ 正在停止 sing-box...${RESET}"
-    systemctl stop sing-box 2>/dev/null
+    svc_stop_singbox
 
     echo -e "${BLUE}▶ 正在替换 sing-box...${RESET}"
-
-    if ! mv -f "$new_sb" "$SB_BIN"; then
+    local _sb_new="${SB_BIN}.new.$$"
+    if ! install -m 755 "$new_sb" "$_sb_new" || ! mv -f "$_sb_new" "$SB_BIN"; then
+        rm -f "$_sb_new"
         echo -e "${RED}❌ 替换 sing-box 失败，正在恢复旧版本...${RESET}"
 
         if [ -f "$SB_BIN.bak" ]; then
@@ -292,7 +338,7 @@ update_xhttp_v2rayapi() {
             chmod 755 "$SB_BIN"
         fi
 
-        systemctl start sing-box 2>/dev/null
+        svc_start_singbox
         rm -rf "$tmp"
         return 1
     fi
@@ -312,7 +358,7 @@ update_xhttp_v2rayapi() {
             chmod 755 "$SB_BIN"
         fi
 
-        systemctl start sing-box 2>/dev/null
+        svc_start_singbox
         rm -rf "$tmp"
         return 1
     fi
@@ -321,10 +367,10 @@ update_xhttp_v2rayapi() {
 
     echo -e "${BLUE}▶ 正在启动 xhttp-V2Ray API 版 sing-box...${RESET}"
 
-    systemctl start sing-box 2>/dev/null
+    svc_start_singbox
     sleep 1
 
-    if systemctl is-active --quiet sing-box; then
+    if svc_singbox_active; then
         echo -e "${GREEN}✅ xhttp-V2Ray API 更新成功，sing-box 已正常运行!${RESET}"
         echo
         echo -e "${GREEN}版本信息:${RESET}"
