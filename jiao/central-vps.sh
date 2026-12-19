@@ -18,9 +18,9 @@ BASE_DIR=/etc/central-vps
 DATA_DIR=$BASE_DIR/data
 VPS_FILE=$DATA_DIR/vps.json
 LOCAL_SCRIPT=/usr/local/bin/central-vps.sh
-SCRIPT_URL="https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/jiao/central-vps.sh"
+SCRIPT_URL="https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/main/scripts/central-vps.sh"
 PORT=18089
-AGENT_URL="https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/jiao/agent.sh"
+AGENT_URL="https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/main/scripts/agent.sh"
 WG_INTERFACE=central-mgmt
 WG_PORT=51821
 WG_NETWORK=10.231.47
@@ -38,7 +38,7 @@ SUB_DIR=/etc/central-vps-sub
 NGINX_USERS_DIR=/etc/nginx/conf.d/central_vps_users
 NGINX_OLD_MAIN_CONF=/etc/nginx/conf.d/central_vps_sub.conf
 # sing-box 安装脚本（原 http://cfsb.133134.xyz 跳转到的 sing-box-cf08.sh 已 404，改为 HTTPS 直连仓库）
-SINGBOX_INSTALL_URL="${SINGBOX_INSTALL_URL:-https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/jiao/sing-box-08.sh}"
+SINGBOX_INSTALL_URL="${SINGBOX_INSTALL_URL:-https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/main/scripts/sing-box-08.sh}"
 mkdir -p "$BASE_DIR" "$DATA_DIR"
 chmod 700 "$BASE_DIR" "$DATA_DIR"
 [ -f "$VPS_FILE" ] || echo '{"vps":[]}' > "$VPS_FILE"

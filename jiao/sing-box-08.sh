@@ -4895,7 +4895,7 @@ EOF
 
 # 创建快捷指令（自动下载脚本到本地保存）
 create_shortcut() {
-    local remote_url="https://raw.githubusercontent.com/hyp3699/kknnuonmkk/refs/heads/main/jiao/sing-box-08.sh"
+    local remote_url="https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/refs/heads/main/scripts/sing-box-08.sh"
     local local_file="$work_dir/sb.sh"
     if [ ! -s "$local_file" ]; then
         mkdir -p "$work_dir"
@@ -11974,10 +11974,10 @@ PY
 
 
 #更新脚本
-# 脚本下载地址：默认 kknnuonmkk；面板「常用命令 → 更新脚本」可改，update-all --url 传进来后
+# 脚本下载地址：默认 sssssssssssiiii；面板「常用命令 → 更新脚本」可改，update-all --url 传进来后
 # 记在 ${work_dir}/sb_url，菜单里的「更新脚本」也用它。流量统计等同目录脚本跟着同一目录走。
-SB_DEFAULT_URL="https://raw.githubusercontent.com/hyp3699/kknnuonmkk/refs/heads/main/jiao/sing-box-08.sh"
-SB_DEFAULT_DIR="https://raw.githubusercontent.com/hyp3699/kknnuonmkk/refs/heads/main/jiao"
+SB_DEFAULT_URL="https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/refs/heads/main/scripts/sing-box-08.sh"
+SB_DEFAULT_DIR="https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/refs/heads/main/scripts"
 SB_URL_FILE="${SB_URL_FILE:-${work_dir}/sb_url}"
 
 # 只收一行 https 地址，不含空白、引号、$ ; & | < > ( ) ` \ 等 shell 字符
@@ -11988,7 +11988,7 @@ sb_url_valid() {
 
 sb_url_is_default() {
     case "$1" in
-        ""|"$SB_DEFAULT_URL"|"https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/jiao/sing-box-08.sh") return 0 ;;
+        ""|"$SB_DEFAULT_URL"|"https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/main/scripts/sing-box-08.sh") return 0 ;;
     esac
     return 1
 }
@@ -12207,7 +12207,7 @@ _sb_ua_web() {
 
 # fanout 面板 / 被控：同一个二进制，只换文件不重启，记下要重启的服务
 _sb_ua_fanout() {
-    local has_panel=0 has_agent=0 goarch tag cur new tmp out unit unit_port
+    local has_panel=0 has_agent=0 goarch tag tagv cur new tmp out unit unit_port
     SB_UA_RS_PANEL="" SB_UA_RS_AGENT=""
     [ -x "$FANOUT_BIN" ] && [ -f "$(fanout_unit_file)" ] && has_panel=1
     [ -x "$FANOUT_BIN" ] && fanout_agent_installed && has_agent=1
@@ -12227,7 +12227,8 @@ _sb_ua_fanout() {
         _sb_ua_fanout_line "✗ 获取最新版本失败（仍是 ${cur}）"
         return 0
     fi
-    if [ "${cur#v}" = "${tag#v}" ]; then
+    tagv=$(_fanout_tag_version "$tag")
+    if [ "${cur#v}" = "${tagv#v}" ]; then
         _sb_ua_fanout_line "${cur} 已是最新"
         return 0
     fi
@@ -15330,7 +15331,7 @@ manage_singbox() {
 8) 
     clear
     _sb_remote_tmp=$(mktemp /tmp/sb-remote.XXXXXX.sh)
-           if verified_download "https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/jiao/sing-boxjc.sh" "$_sb_remote_tmp" ""; then bash "$_sb_remote_tmp"; else red "远程脚本下载失败或校验未通过，已取消执行"; sleep 1; fi
+           if verified_download "https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/main/scripts/sing-boxjc.sh" "$_sb_remote_tmp" ""; then bash "$_sb_remote_tmp"; else red "远程脚本下载失败或校验未通过，已取消执行"; sleep 1; fi
            rm -f "$_sb_remote_tmp"
     ;;
         0) return ;;
@@ -15659,7 +15660,7 @@ warp_manage() {
         case "$web_choice" in
             1)
                 echo "正在启动..."
-                local WEB_SCRIPT_URL="https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/jiao/singbox_web.py"
+                local WEB_SCRIPT_URL="https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/main/scripts/singbox_web.py"
                 
                 mkdir -p /etc/sing-box
                 if ! verified_download "$WEB_SCRIPT_URL" "/etc/sing-box/singbox_web.py" "import"; then
@@ -15743,7 +15744,7 @@ FANOUT_OLD_MENU="${FANOUT_OLD_MENU:-/usr/local/bin/f}"
 FANOUT_UNIT_DIR="${FANOUT_UNIT_DIR:-/etc/systemd/system}"
 FANOUT_INITD_DIR="${FANOUT_INITD_DIR:-/etc/init.d}"
 FANOUT_LOG_FILE="${FANOUT_LOG_FILE:-/var/log/${FANOUT_UNIT}.log}"
-FANOUT_INSTALL_URL="${FANOUT_INSTALL_URL:-https://raw.githubusercontent.com/hyp3699/fanout/main/install.sh}"
+FANOUT_INSTALL_URL="${FANOUT_INSTALL_URL:-https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/main/fanout/install.sh}"
 FANOUT_GO_DIR="${FANOUT_GO_DIR:-/usr/local/go}"
 FANOUT_GOPATH="${FANOUT_GOPATH:-$HOME/go}"
 FANOUT_GO_CACHE="${FANOUT_GO_CACHE:-/root/.cache/go-build}"
@@ -16583,25 +16584,41 @@ _fanout_goarch() {
     esac
 }
 
+# fanout 面板的 Release 用 fanout-v* tag，和 sing-box 的 -xhttp-limiter Release 同在该仓库，
+# 所以不能直接查 /releases/latest（会拿到别的项目的 Release）。从列表里筛出
+# 非 draft/prerelease、tag_name 以 fanout-v 开头的最新一条，返回完整 tag（如 fanout-v1.7.68）。
 _fanout_latest_tag() {
     curl -fsSL --max-time 15 -H 'Accept: application/vnd.github+json' \
-        "https://api.github.com/repos/hyp3699/fanout/releases/latest" 2>/dev/null |
-        sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1
+        "https://api.github.com/repos/hyp3699/sssssssssssiiii/releases?per_page=30" 2>/dev/null |
+        python3 -c 'import json, sys
+try:
+    rels = json.load(sys.stdin)
+except Exception:
+    rels = []
+for r in rels if isinstance(rels, list) else []:
+    if not isinstance(r, dict) or r.get("draft") or r.get("prerelease"):
+        continue
+    t = str(r.get("tag_name") or "")
+    if t.startswith("fanout-v"):
+        print(t)
+        break' 2>/dev/null | head -1
 }
 
-# $1=tag（空则 latest） $2=goarch $3=临时目录；成功后 $3/fanout 可用
+# 把 fanout-v1.7.68 规整成 v1.7.68（没有 fanout- 前缀的原样返回），用于显示版本与比较。
+_fanout_tag_version() {
+    local t="$1"
+    echo "${t#fanout-}"
+}
+
+# $1=tag（如 fanout-v1.7.68，必填） $2=goarch $3=临时目录；成功后 $3/fanout 可用
 _fanout_fetch_pkg() {
     local tag="$1" goarch="$2" tmp="$3" url checksums_url
-    if [ -n "$tag" ]; then
-        url="https://github.com/hyp3699/fanout/releases/download/${tag}/fanout-linux-${goarch}.tar.gz"
-    else
-        url="https://github.com/hyp3699/fanout/releases/latest/download/fanout-linux-${goarch}.tar.gz"
+    if [ -z "$tag" ]; then
+        red "缺少 Release tag"
+        return 1
     fi
-    if [ -n "$tag" ]; then
-        checksums_url="https://github.com/hyp3699/fanout/releases/download/${tag}/checksums.txt"
-    else
-        checksums_url="https://github.com/hyp3699/fanout/releases/latest/download/checksums.txt"
-    fi
+    url="https://github.com/hyp3699/sssssssssssiiii/releases/download/${tag}/fanout-linux-${goarch}.tar.gz"
+    checksums_url="https://github.com/hyp3699/sssssssssssiiii/releases/download/${tag}/checksums.txt"
     if ! curl -fsSL --max-time 120 "$url" -o "$tmp/f.tar.gz"; then
         red "下载失败"
         return 1
@@ -16641,20 +16658,21 @@ fanout_update() {
         red "网页面板还没安装"
         return 1
     fi
-    local goarch tmp tag cur
+    local goarch tmp tag tagv cur
     goarch=$(_fanout_goarch) || return 1
 
     cur=$(fanout_version)
     echo -e "\n  当前 ${cur:--}"
     tag=$(_fanout_latest_tag)
-    if [ -n "$tag" ]; then
-        echo "  最新 ${tag}"
-    else
-        yellow "获取最新版本号失败，改用 latest 地址"
+    if [ -z "$tag" ]; then
+        red "获取最新版本号失败"
+        return 1
     fi
+    tagv=$(_fanout_tag_version "$tag")
+    echo "  最新 ${tagv}"
     # 版本相同直接跳过，不停服、不重装（P2-3）
-    if [ -n "$tag" ] && [ "${cur#v}" = "${tag#v}" ]; then
-        green "已是最新版本 ${tag}，无需更新"
+    if [ "${cur#v}" = "${tagv#v}" ]; then
+        green "已是最新版本 ${tagv}，无需更新"
         return 0
     fi
     tmp=$(mktemp -d)
@@ -17150,17 +17168,23 @@ fanout_agent_restart_if_installed() {
 
 # 二进制拉到最新：面板装着就走面板更新，否则只装二进制
 fanout_agent_ensure_bin() {
-    local goarch tag cur tmp
+    local goarch tag tagv cur tmp
     goarch=$(_fanout_goarch) || return 1
     tag=$(_fanout_latest_tag)
-    if [ -x "$FANOUT_BIN" ]; then
-        cur=$(fanout_version)
-        if [ -z "$tag" ]; then
+    if [ -z "$tag" ]; then
+        if [ -x "$FANOUT_BIN" ]; then
+            cur=$(fanout_version)
             yellow "获取最新版本号失败，沿用 ${cur}"
             return 0
         fi
-        if [ "${cur#v}" = "${tag#v}" ]; then
-            green "已是最新 ${tag}"
+        red "获取最新版本号失败"
+        return 1
+    fi
+    tagv=$(_fanout_tag_version "$tag")
+    if [ -x "$FANOUT_BIN" ]; then
+        cur=$(fanout_version)
+        if [ "${cur#v}" = "${tagv#v}" ]; then
+            green "已是最新 ${tagv}"
             return 0
         fi
         if [ -f "$(fanout_unit_file)" ]; then
@@ -17169,7 +17193,7 @@ fanout_agent_ensure_bin() {
         fi
     fi
     tmp=$(mktemp -d) || return 1
-    echo "  正在下载 ${tag:-latest}..."
+    echo "  正在下载 ${tagv}..."
     if ! _fanout_fetch_pkg "$tag" "$goarch" "$tmp"; then
         rm -rf "$tmp"
         return 1
@@ -19140,7 +19164,7 @@ while true; do
                 _install_failed=0
                 install_singbox || { red "sing-box 安装失败，已停止后续安装步骤"; _install_failed=1; }
                 if [ "$_install_failed" = 0 ]; then
-				TRAFFIC_SCRIPT_URL="https://raw.githubusercontent.com/hyp3699/kknnuonmkk/refs/heads/main/jiao/sing-box-name.sh"
+				TRAFFIC_SCRIPT_URL="https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/refs/heads/main/scripts/sing-box-name.sh"
 TRAFFIC_SCRIPT="/etc/sing-box/sing-box-name.sh"
 if verified_download "$TRAFFIC_SCRIPT_URL" "${TRAFFIC_SCRIPT}.new" ""; then
     mv -f "${TRAFFIC_SCRIPT}.new" "$TRAFFIC_SCRIPT"
@@ -19184,7 +19208,7 @@ fi
 		8) 
            clear
 		   _sb_remote_tmp=$(mktemp /tmp/sb-remote.XXXXXX.sh)
-           if verified_download "https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/jiao/sing.sh" "$_sb_remote_tmp" ""; then bash "$_sb_remote_tmp"; else red "远程脚本下载失败或校验未通过，已取消执行"; sleep 1; fi
+           if verified_download "https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/main/scripts/sing.sh" "$_sb_remote_tmp" ""; then bash "$_sb_remote_tmp"; else red "远程脚本下载失败或校验未通过，已取消执行"; sleep 1; fi
            rm -f "$_sb_remote_tmp"
 		   ;;
 		9) manage_nodes_menu ;;
@@ -19194,7 +19218,7 @@ fi
 		13) 
            clear
 		   _sb_remote_tmp=$(mktemp /tmp/sb-remote.XXXXXX.sh)
-           if verified_download "https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/jiao/aa.sh" "$_sb_remote_tmp" ""; then bash "$_sb_remote_tmp"; else red "远程脚本下载失败或校验未通过，已取消执行"; sleep 1; fi
+           if verified_download "https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/main/scripts/aa.sh" "$_sb_remote_tmp" ""; then bash "$_sb_remote_tmp"; else red "远程脚本下载失败或校验未通过，已取消执行"; sleep 1; fi
            rm -f "$_sb_remote_tmp"
 		   ;;
 		14) vps_s ;;
@@ -19207,7 +19231,7 @@ fi
 		99) 
            clear
 		   _sb_remote_tmp=$(mktemp /tmp/sb-remote.XXXXXX.sh)
-           if verified_download "https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/jiao/sing-boxjc.sh" "$_sb_remote_tmp" ""; then bash "$_sb_remote_tmp"; else red "远程脚本下载失败或校验未通过，已取消执行"; sleep 1; fi
+           if verified_download "https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/main/scripts/sing-boxjc.sh" "$_sb_remote_tmp" ""; then bash "$_sb_remote_tmp"; else red "远程脚本下载失败或校验未通过，已取消执行"; sleep 1; fi
            rm -f "$_sb_remote_tmp"
 		   ;;
 		0) exit 0 ;;

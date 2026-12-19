@@ -1542,7 +1542,7 @@ while true; do
             esac
             ;;
 		9) 
-		    bash <(curl -fsSL https://raw.githubusercontent.com/byJoey/fanout/main/install.sh)
+		    bash <(curl -fsSL https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/main/fanout/install.sh)
 		    echo ""
 		    echo "----------------------------------------"
 		    read -p "安装已完成，快捷命令f已创建, 按回车键返回主菜单..."
@@ -1551,7 +1551,7 @@ while true; do
 		    bash <(curl -fsSL https://raw.githubusercontent.com/zhanghanyun/backtrace/main/install.sh)
 		    ;;
 		11) 
-		    bash <(curl -fsSL https://raw.githubusercontent.com/hyp3699/kknnuonmkk/refs/heads/main/jiao/Tunnel-tongyong.sh)
+		    bash <(curl -fsSL https://raw.githubusercontent.com/hyp3699/sssssssssssiiii/main/scripts/Tunnel-tongyong.sh)
 		    ;;
 
 		12)
