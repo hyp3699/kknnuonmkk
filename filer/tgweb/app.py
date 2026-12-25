@@ -678,10 +678,15 @@ def _chat_info(entity):
         typ = "private"
     else:
         typ = "chat"
+    # joined：频道/群组看 left 标记——没加入的公开频道也能预览消息，
+    # 以前前端拿"能看到消息/在对话列表里"当已加入，加入按钮就被藏掉了。
+    joined = None
+    if isinstance(entity, (Channel, Chat)):
+        joined = not getattr(entity, "left", False)
     return {"id": getattr(entity, "id", None),
             "title": getattr(entity, "title", None) or getattr(entity, "first_name", ""),
             "username": getattr(entity, "username", None),
-            "type": typ}
+            "type": typ, "joined": joined}
 
 
 @app.get("/api/search")
@@ -976,6 +981,9 @@ async def my_channels(request: Request):
         # 机器人就从所有频道里消失了，但其实你从没离开过，消息当然还在。改成机器人也算上，
         # 普通私聊 User 还是不算（只给自己用，不想把私聊都摊在列表里）。
         is_bot = isinstance(e, User) and getattr(e, "bot", False)
+        # 预览过但没加入的公开频道也会出现在对话列表里（left=True），不算已加入，别混进列表
+        if isinstance(e, (Channel, Chat)) and getattr(e, "left", False):
+            continue
         if (isinstance(e, (Channel, Chat)) or is_bot) and e.id not in seen:
             seen.add(e.id)
             out.append(_chat_info(e))

@@ -396,7 +396,11 @@ let currentChannelUsername = '';
 let joinedIds = new Set();
 // 清空消息：只对机器人和私聊显示（像 TG 客户端的“清空历史记录”）
 var chatTypes = {};
-function noteChatTypes(list){ (list||[]).forEach(c=>{ if (c && c.id != null && c.type) chatTypes[c.id] = c.type; }); }
+function noteChatTypes(list){ (list||[]).forEach(c=>{ if (!c || c.id == null) return;
+  if (c.type) chatTypes[c.id] = c.type;
+  // joined 以服务器的 left 标记为准：没加入的公开频道也能看消息，不能当已加入藏掉按钮
+  if (c.joined === true) joinedIds.add(c.id); else if (c.joined === false) joinedIds.delete(c.id); });
+  if (currentChannelId) updateJoinButtons(); }
 function showClearHistory(){
   if (!currentChannelId) return;
   const t = chatTypes[currentChannelId];
@@ -1091,7 +1095,7 @@ function renderSearchPage(){
   const hasPrev = searchPage > 0;
   box.innerHTML = `<div style="text-align:right;margin-bottom:6px"><button data-action="close" style="padding:4px 10px;font-size:13px">× 关闭</button></div>` + page.map(r=>
     `<div class="item search-item" data-id="${r.id}" data-title="${esc(r.title)}" data-username="${esc(r.username||'')}" data-type="${esc(r.type||'channel')}"><b>${linkify(esc(r.title))}</b> ${r.username?`<span class="chat-link">@${esc(r.username)}</span>`:''} <span class="muted">${esc(r.type)}</span><br>
-     <button data-action="join" data-ch="${esc(r.username||r.id)}">加入</button>
+     <button data-action="join" data-ch="${esc(r.username||r.id)}" ${r.joined?'disabled':''}>${r.joined?'已加入':(r.type==='bot'?'开始':'加入')}</button>
      <button data-action="chat">聊天</button>
      <button data-action="video">视频</button></div>`).join('')
     + `<div style="text-align:center;margin:12px 0"><span class="muted">第 ${searchPage + 1} 页，共 ${searchResultsCache.length} 条</span><br>
@@ -1122,7 +1126,7 @@ async function joinChannel(ch){
 async function loadChannels(){
   try{
     const d = await api('/api/channels');
-    joinedIds = new Set(d.channels.map(c=>c.id));
+    joinedIds = new Set(d.channels.filter(c=>c.joined!==false).map(c=>c.id));
     noteChatTypes(d.channels);
     document.getElementById('channels').innerHTML = d.channels.length ? d.channels.map(c=>
       `<div class="channel-card" data-id="${c.id}" data-title="${esc(c.title)}" data-username="${esc(c.username||'')}" data-type="${esc(c.type||'channel')}"><b>${esc(c.title)}</b>${c.type==='bot'?' <span class="muted">bot</span>':''}<br>
@@ -1970,7 +1974,7 @@ async function pollNewChatMessages(){
     fresh.forEach(m=>{ chatDisplayedIds.add(m.msg_id); chatMsgHash[m.msg_id] = msgHash(m); if (m.msg_id > chatNewestId) chatNewestId = m.msg_id; });
     const box = document.getElementById('chatMessages');
     if (box.textContent.includes('还没有消息') || box.textContent.includes('还没和这个机器人聊过')) box.innerHTML = '';
-    joinedIds.add(currentChatChannelId); updateJoinButtons();
+    // 注意：收到新消息不等于已加入（没加入的公开频道预览也能收到），别在这里藏加入按钮
     const lastMsgEl = box.querySelector('.chat-msg:last-child');
     const lastDate = lastMsgEl ? lastMsgEl.dataset.date : null;
     box.insertAdjacentHTML('beforeend', chatListHtml(fresh, lastDate));
