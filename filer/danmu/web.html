@@ -1022,7 +1022,7 @@ function playUiReset(){try{GESTRESET()}catch(e){}noticeOff()}  // 顺手把滑�
 })();
 addEventListener('blur',playUiReset);  // 切后台/锁屏：提示框和手势状态一并收掉
 document.addEventListener('visibilitychange',()=>{if(document.hidden)playUiReset()});
-// ---------- 缓冲设置（m3u8 按秒数；mp4 走代理时服务器整部缓存） ----------
+// ---------- 缓冲设置（m3u8 按秒数；mp4 走代理时服务器按秒数前向缓存） ----------
 const BUFS=[[60,'1 分钟'],[120,'2 分钟'],[300,'5 分钟（默认）'],[600,'10 分钟'],[900,'15 分钟']];
 const bufLen=()=>LS.bufSet?+LS.buf||300:300;  // 默认 5 分钟；面板里手动选过才按选的（旧默认值不算数）
 const bufSize=()=>Math.max(120,bufLen()*1.6)*1e6;  // 上限按设置秒数放宽（约 12Mbps），不让容量卡住时长
@@ -1030,13 +1030,16 @@ const bufCookie=()=>{document.cookie='buf='+bufLen()+';path=/;max-age=31536000'}
 function bufPanel(){const p=$('#bufset'),b=bufLen();
   p.innerHTML='<div class="srow"><b style="flex:1">预先缓冲多长时间</b></div><div class="srow" style="flex-wrap:wrap">'+
     BUFS.map(([v,t])=>`<button data-b="${v}" class="${v===b?'on':''}">${t}</button>`).join('')+
-    '</div><div class="st">缓冲越长越不容易卡，但更费流量和内存。m3u8 按设置的时间缓冲；mp4 走代理/加密时服务器后台整部缓存，拖动直接给，直连时由浏览器决定。</div>'+
+    '</div><div class="st">缓冲越长越不容易卡，但更费流量和内存。m3u8 按设置的时间缓冲；mp4 走代理/加密时服务器按设置的时间往前缓存，拖动直接给，直连时由浏览器决定。</div>'+
     `<div class="srow" style="margin-top:8px"><b style="flex:1">去广告</b><button id="bnoad" class="${adOn()?'on':''}">${adOn()?'已开启':'已关闭'}</button></div><div class="st">去掉采集站插在视频里的广告段。个别站正片被误删（跳集、少一段）时关掉。烧在画面里的水印去不掉。</div>`}
 $('#bbuf').onclick=()=>{const p=$('#bufset');if(p.style.display==='none'){bufPanel();p.style.display='block'}else p.style.display='none'};
 $('#bufset').onclick=e=>{if(e.target.id==='bnoad'){LS.noad=adOn()?'0':'1';bufPanel();setSt(adOn()?'去广告已开启，重新加载本集…':'去广告已关闭，重新加载本集…');if(st.vod)play(st.from,st.ep,V.currentTime);return}
   const b=e.target.closest('button[data-b]');if(!b)return;LS.buf=b.dataset.b;LS.bufSet='1';
   bufCookie();if(hls){hls.config.maxBufferLength=bufLen();hls.config.maxMaxBufferLength=bufLen();hls.config.maxBufferSize=bufSize()}
   bufPanel();setSt('缓冲已设为 '+b.textContent)};
+let DURU='';V.addEventListener('loadedmetadata',()=>{const c=CURLOAD;  // mp4 时长报给服务器：前向缓存按设置秒数算字节，不整部下
+  if(c&&c.kind==='file'&&c.px&&isFinite(V.duration)&&V.duration>0&&DURU!==c.u){DURU=c.u;
+    fetch('/api/warm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({u:c.u,h:HDR||'',dur:V.duration})}).catch(()=>{})}});
 setInterval(()=>{if(st.vod&&!V.paused)saveHist()},10000);
 V.addEventListener('pause',()=>saveHist());
 $('#bpx').classList.toggle('on',st.px);
