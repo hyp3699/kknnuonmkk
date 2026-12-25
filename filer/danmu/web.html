@@ -549,6 +549,8 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)saveHist(tr
 async function openVod(key,id){
   const nav=NAV;
   $('#info').innerHTML='<div class="msg">加载中…</div>';$('#froms').innerHTML='';$('#eps').innerHTML='';$('#dtitle').textContent='';$('#epnow').style.display='none';$('#ftit').textContent='';
+  // 详情和播放记录并行拉，起播少等一趟
+  const histP=api(`/api/history?key=${encodeURIComponent(key)}&id=${encodeURIComponent(id)}`).catch(()=>null);
   let d; try{d=await api(`/api/vod?key=${encodeURIComponent(key)}&ids=${encodeURIComponent(id)}`)}catch(e){}
   if(nav!==NAV)return;  // 加载时已经返回/换了页面
   const v=d&&d.list&&d.list[0];
@@ -563,7 +565,9 @@ async function openVod(key,id){
   if(!v.groups.length){$('#eps').innerHTML='<div class="msg">没有可播放的地址</div>';fail('这个站没有可播放的地址');return}
   // 优先 m3u8 线路；恢复上次进度
   // 播放记录按片名合并：别的配置/采集站看过的，换到这里按集名接着播
-  let saved=null,same=true;try{const r=await api(`/api/history?key=${encodeURIComponent(key)}&id=${encodeURIComponent(id)}&name=${encodeURIComponent(v.vod_name)}`);if(r){same=r.key===key&&String(r.id)===String(id);saved={f:r.f,e:r.e,t:r.t,en:r.en}}}catch(e){}
+  let saved=null,same=true;try{let r=await histP;
+    if(!r)r=await api(`/api/history?key=${encodeURIComponent(key)}&id=${encodeURIComponent(id)}&name=${encodeURIComponent(v.vod_name)}`).catch(()=>null);
+    if(r){same=r.key===key&&String(r.id)===String(id);saved={f:r.f,e:r.e,t:r.t,en:r.en}}}catch(e){}
   if(nav!==NAV)return;
   if(CARRY&&nm(CARRY.name)===nm(v.vod_name)){saved={f:CARRY.f,e:CARRY.e,t:CARRY.t,en:CARRY.en};same=false}  // 换源：接着刚才那集和进度
   CARRY=null;
@@ -642,11 +646,11 @@ $('#eps').onclick=e=>{const b=e.target.closest('button');if(!b)return;const i=+b
 let hls=null, triedPx=false, HDR='';
 const V=$('#v');
 let LG=0,WDT=0;
-function stopPlay(){LG++;clearTimeout(WDT);V.onerror=null;if(hls){hls.destroy();hls=null}V.removeAttribute('src');V.load();dmReset([]);PVB='';PVGOT=false;PVON=false;try{playUiReset()}catch(e){}}
+function stopPlay(){LG++;CURLOAD=null;clearTimeout(WDT);V.onerror=null;if(hls){hls.destroy();hls=null}V.removeAttribute('src');V.load();dmReset([]);PVB='';PVGOT=false;PVON=false;try{playUiReset()}catch(e){}}
 function setSt(t){$('#st').textContent=t}
 function play(fi,ei,t0){
   saveHist();
-  st.from=fi;st.ep=ei;triedPx=false;lastT=t0||0;
+  st.from=fi;st.ep=ei;triedPx=false;lastT=t0||0;SLOW.tries=0;SLOW.lastSwitch=0;WARMED='';
   $('#eps').querySelectorAll('button').forEach(b=>b.classList.toggle('on',+b.dataset.i===ei));
   const ep=st.vod.groups[fi].eps[ei]; if(!ep) return;
   if(st.vod.t4){  // T4 接口：先让服务器解析出真实地址
@@ -818,6 +822,52 @@ addEventListener('message',e=>{
   if(d.type==='tg_open_px')pxOpen()  // tgweb 角标点了：打开“视频走哪里”
 });
 const kindOf=u=>/\.m3u8(\?|#|$)/i.test(u)?'hls':(/\.(mp4|mkv|webm|flv|mov|m4v)(\?|#|$)/i.test(u)?'file':'');
+// ---------- 路径记忆：哪个视频域名直连能播、哪个必须走代理，记 6 小时，下一集直接走对的路 ----------
+const hostOf=u=>{try{return new URL(u).hostname}catch(e){return ''}};
+function hostMem(u){try{const m=JSON.parse(LS.hostmem||'{}')[hostOf(u)];return m&&Date.now()-m.t<6*3600e3?m:null}catch(e){return null}}
+function hostRemember(u,px){const h=hostOf(u);if(!h)return;try{const m=JSON.parse(LS.hostmem||'{}');
+  if(Object.keys(m).length>200)for(const k in m)if(Date.now()-m[k].t>6*3600e3)delete m[k];
+  m[h]={px:px?1:0,t:Date.now()};LS.hostmem=JSON.stringify(m)}catch(e){}}
+// ---------- 慢速看门狗：能播但一直转圈（不报错）时自动换路 ----------
+// 判定：想播却缓冲水位低 + waiting 累计超时，或分片下载速率持续低于码率。只在自动模式换 CDN/直连↔代理，
+// 指定 CDN/节点/直连尊重用户选择，只在卡死很久时走自动换源（LS.auto 关了就不动）。
+let CURLOAD=null,SLOW={tries:0,waitMs:0,waitSince:0,rate:0,lastSwitch:0,started:0};
+const bufAhead=()=>{try{const b=V.buffered;for(let i=0;i<b.length;i++)if(V.currentTime>=b.start(i)-0.5&&V.currentTime<=b.end(i))return b.end(i)-V.currentTime}catch(e){}return 0};
+V.addEventListener('waiting',()=>{if(!SLOW.waitSince)SLOW.waitSince=Date.now()});
+V.addEventListener('playing',()=>{if(SLOW.waitSince){SLOW.waitMs+=Date.now()-SLOW.waitSince;SLOW.waitSince=0}});
+setInterval(()=>{
+  if(!CURLOAD||!V.currentSrc||V.paused||V.ended||document.hidden)return;
+  const now=Date.now(),waiting=SLOW.waitMs+(SLOW.waitSince?now-SLOW.waitSince:0);
+  if(now-SLOW.started<12000)return;  // 起播先给 12 秒
+  if(bufAhead()>12){SLOW.waitMs=0;SLOW.waitSince=0;return}  // 缓冲够了，清账
+  const lvl=hls&&hls.levels&&hls.levels[hls.currentLevel],br=lvl&&lvl.bitrate?lvl.bitrate:0;
+  const slowRate=SLOW.rate>0&&br>0&&SLOW.rate<br*1.1;
+  if(!(waiting>8000||(slowRate&&waiting>4000)))return;
+  if(now-SLOW.lastSwitch<30000||SLOW.tries>=3)return;  // 冷却 + 最多换 3 次，防来回跳
+  SLOW.tries++;SLOW.lastSwitch=now;SLOW.waitMs=0;SLOW.waitSince=0;
+  const c=CURLOAD,t=lastT||V.currentTime||0;
+  if(pxAuto()&&pxSwitch(PXB)){setSt('播放太慢，换个域名试试…');load(c.u,t,c.px,c.kind,c.xs);return}
+  if(pxSel()==='auto'||!LS.pxs){  // 自动选择（或从没选过）：直连↔代理换一条路
+    if(!c.px&&!encUse()){hostRemember(c.u,true);setSt('播放太慢，改走代理…');load(c.u,t,true,c.kind,c.xs);return}
+    if(c.px&&!encUse()&&!HDR){setSt('播放太慢，改直连试试…');load(c.u,t,false,c.kind,c.xs);return}}
+  fail('播放太慢');
+},2000);
+// ---------- 下一集预热：快播完时提前把下一集列表+前几个分片暖好，切集不冷启动 ----------
+let WARMED='';
+function warmNext(){
+  const g=st.vod&&st.vod.groups[st.from];if(!g||st.ep+1>=g.eps.length)return;
+  const key=st.from+':'+(st.ep+1);if(WARMED===key)return;WARMED=key;
+  const ep=g.eps[st.ep+1];
+  const go=(u,hd)=>{
+    if(!u||!/^https?:/.test(u))return;
+    if(st.px||encUse()||hd){post('/api/warm',{u,h:hd||''}).catch(()=>{})}
+    else{try{const l=document.createElement('link');l.rel='preconnect';l.href=new URL(u).origin;document.head.append(l)}catch(e){}
+      if(kindOf(u)==='hls')fetch(u,{mode:'no-cors',cache:'reload'}).catch(()=>{})}};
+  if(st.vod.t4){const vod=st.vod;
+    api(`/api/play?key=${encodeURIComponent(vod.key)}&id=${encodeURIComponent(ep.u)}&flag=${encodeURIComponent(g.f)}`)
+      .then(r=>{if(r&&r.url)go(r.url,r.header&&Object.keys(r.header).length?JSON.stringify(r.header):'')}).catch(()=>{})}
+  else go(ep.u,'');
+}
 function load(u,t0,px,kind,xs){
   try{playUiReset()}catch(e){}  // 换集/重载：上一轮的滑动提示和手势状态作废
   const lg=++LG;clearTimeout(WDT);ORI=null;clearTimeout(ORIT);
@@ -825,6 +875,8 @@ function load(u,t0,px,kind,xs){
   if(hls){hls.destroy();hls=null}
   V.onerror=null;V.onloadedmetadata=null;V.removeAttribute('src');
   const EU=encUse();if(EU)px=true;  // 开着加密：不管代理开关，全部经服务器加密
+  if(!px&&!EU&&(pxSel()==='auto'||!LS.pxs)){const hm=hostMem(u);if(hm&&hm.px)px=true}  // 这个域名上次必须走代理，直接走代理不白等
+  CURLOAD={u,kind:kind||kindOf(u),px,xs};SLOW.started=Date.now();SLOW.waitMs=0;SLOW.waitSince=0;SLOW.rate=0;
   const srcP=px?'/px?u='+encodeURIComponent(u)+(HDR?'&h='+encodeURIComponent(HDR):''):u;let src=srcP,fsrc=srcP,isF=false;
   const why=px?(EU?'加密':(st.px?'代理':(HDR?'这个站要求走代理':'直连不行，已自动走代理'))):'';
   $('#bpx').classList.toggle('auto',px&&!st.px&&!EU);$('#bpx').textContent=px&&!st.px&&!EU?'代理(自动)':'代理';
@@ -836,19 +888,19 @@ function load(u,t0,px,kind,xs){
   if(EU){  // 加密：m3u8 走 /px?x=，mp4 走 /pv/（Service Worker 解密），地址都藏在 token 里
     if(!xs){encTok(u,HDR).then(t=>{if(lg===LG)load(u,t0,px,kind,t)}).catch(()=>{if(lg===LG)load(u,t0,px,kind,'-')});return}
     if(xs!=='-'){src='/px?x='+xs;if(pvOk())fsrc='/pv/'+xs}}
-  const toPx=(t,m)=>{if(pxSel()!=='auto')return false;  // 只有「自动选择」才自动换线路：直连/节点/指定 CDN 失败都不换
+  const toPx=(t,m)=>{if(pxSel()!=='auto'&&LS.pxs)return false;  // 只有「自动选择」才自动换线路：指定 CDN/节点/直连失败都不换（从没选过的也自动试代理）
     if(triedPx||EU)return false;  // 加密时不退回直连
-    if(!px){triedPx=true;setSt(m);load(u,t,true,kind==='try'?'':kind);return true}
+    if(!px){triedPx=true;hostRemember(u,true);setSt(m);load(u,t,true,kind==='try'?'':kind);return true}
     if(st.px&&!HDR){triedPx=true;setSt('代理放不了（视频服务器拒绝了 VPS），改直连…');load(u,t,false,kind==='try'?'':kind);return true}  // 手动开了代理也不行：退回直连试一次
     return false};
-  WDT=setTimeout(()=>{if(lg!==LG||V.readyState>=1)return;  // 20 秒没连上算失败
-    if(!toPx(t0,'直连超时，改用代理…'))fail('连接超时')},20000);
+  WDT=setTimeout(()=>{if(lg!==LG||V.readyState>=1)return;  // 10 秒没连上算失败，赶紧换路别干等
+    if(!toPx(t0,'直连超时，改用代理…'))fail('连接超时')},10000);
   let stShow=null;
   const start=()=>{if(lg!==LG)return;clearTimeout(WDT);stShow=()=>{const ok=isF?fsrc.startsWith('/pv/'):src.startsWith('/px?x=');
     const pvOn=isF&&fsrc.startsWith('/pv/');
     // 加密 mp4 这一段实际走的域名：SW 报上来的优先（还没报、又选了指定 CDN 就先写它的名字）；主域名不加后缀
     const via=pvOn?(PVGOT?(PVB?pxNameOf(PVB):''):(pxSel().startsWith('c:')?pxName():'')):(px?pxName():'');
-    const ek=ok?'🔒已加密 ':(ENC.on?'⚠️没加密（'+(!ENC.ok?'服务器缺加密组件':!ENCK?'浏览器不支持':isF?'mp4 解密组件没就绪，刷新一下':'出错')+'） ':'');setSt(ek+(px&&!ok?why+'播放':'')+(ADCUT.n?(px?'，':'')+`已去掉广告 ${ADCUT.n} 段（${ADCUT.s} 秒）`:'')+(via?' · 经 '+via:''))};stShow();if(t0>5)V.currentTime=t0;V.play().catch(()=>{})};
+    const ek=ok?'🔒已加密 ':(ENC.on?'⚠️没加密（'+(!ENC.ok?'服务器缺加密组件':!ENCK?'浏览器不支持':isF?'mp4 解密组件没就绪，刷新一下':'出错')+'） ':'');setSt(ek+(px&&!ok?why+'播放':'')+(ADCUT.n?(px?'，':'')+`已去掉广告 ${ADCUT.n} 段（${ADCUT.s} 秒）`:'')+(via?' · 经 '+via:''))};stShow();if(!EU)hostRemember(u,px);if(t0>5&&Math.abs(V.currentTime-t0)>2)V.currentTime=t0;V.play().catch(()=>{})};
   const asFile=()=>{isF=true;
     const go=()=>{if(lg!==LG)return;V.src=pxu(fsrc);V.onloadedmetadata=start;
       V.onerror=()=>{if(lg!==LG)return;
@@ -861,7 +913,15 @@ function load(u,t0,px,kind,xs){
   pxPick();
   if(kind!=='file'&&window.Hls&&Hls.isSupported()){
     let netTry=0,medTry=0;
-    ADCUT={n:0,s:0};const AL=adLoader();hls=new Hls({loader:AL,pLoader:AL,maxBufferLength:bufLen(),maxMaxBufferLength:Math.max(600,bufLen()*2),maxBufferSize:Math.max(60,bufLen())*1e6});const h=hls;
+    ADCUT={n:0,s:0};const AL=adLoader();
+    // startPosition：续播直接从进度处下分片，不先下 0 秒的再跳；backBufferLength 封顶回看缓冲不挤前向；
+    // capLevelToPlayerSize：手机小屏不拉超屏码率；超时调短让坏源早暴露给换路逻辑
+    hls=new Hls({loader:AL,pLoader:AL,maxBufferLength:bufLen(),maxMaxBufferLength:Math.max(600,bufLen()*2),maxBufferSize:bufSize(),
+      backBufferLength:60,startPosition:t0>5?t0:-1,startFragPrefetch:true,startLevel:-1,capLevelToPlayerSize:true,
+      abrEwmaDefaultEstimate:+LS.bw||1500000,manifestLoadingTimeOut:8000,manifestLoadingMaxRetry:1,
+      levelLoadingTimeOut:8000,fragLoadingTimeOut:15000,fragLoadingMaxRetry:2,fragLoadingRetryDelay:500});const h=hls;
+    h.on(Hls.Events.FRAG_LOADED,(e,d)=>{try{const st2=d.stats,ms=st2.loading.end-st2.loading.start;
+      if(st2.loaded>0&&ms>50){const r=st2.loaded*8/(ms/1000);SLOW.rate=SLOW.rate?SLOW.rate*0.6+r*0.4:r;LS.bw=Math.round(SLOW.rate)}}catch(err){}});
     h.loadSource(pxu(src));h.attachMedia(V);
     h.on(Hls.Events.MANIFEST_PARSED,start);
     let adShown=0;h.on(Hls.Events.LEVEL_LOADED,()=>{if(lg!==LG||!stShow||ADCUT.n===adShown)return;adShown=ADCUT.n;stShow()});  // 主列表套子列表的站：子列表拉回来才去广告，状态栏补上“已去掉广告”
@@ -874,7 +934,8 @@ function load(u,t0,px,kind,xs){
   }else asFile();
 }
 let lastT=0;
-V.addEventListener('timeupdate',()=>{if(V.currentTime>0)lastT=V.currentTime});
+V.addEventListener('timeupdate',()=>{if(V.currentTime>0)lastT=V.currentTime;
+  if(V.duration&&isFinite(V.duration)&&V.duration-V.currentTime<90&&bufAhead()>15)warmNext()});
 V.addEventListener('ended',()=>next());
 function next(){const g=st.vod&&st.vod.groups[st.from];if(g&&st.ep+1<g.eps.length)play(st.from,st.ep+1,0)}
 // ---------- 播放器框：上一集/下一集/选集、滑动调音量、双击快进快退 ----------
@@ -951,8 +1012,9 @@ function playUiReset(){try{GESTRESET()}catch(e){}noticeOff()}  // 顺手把滑�
 addEventListener('blur',playUiReset);  // 切后台/锁屏：提示框和手势状态一并收掉
 document.addEventListener('visibilitychange',()=>{if(document.hidden)playUiReset()});
 // ---------- 缓冲设置（m3u8 有效；mp4 由浏览器自己缓冲） ----------
-const BUFS=[[30,'30 秒（默认）'],[60,'1 分钟'],[120,'2 分钟'],[300,'5 分钟'],[600,'10 分钟']];
-const bufLen=()=>+LS.buf||30;
+const BUFS=[[30,'30 秒'],[60,'1 分钟（默认）'],[120,'2 分钟'],[300,'5 分钟'],[600,'10 分钟']];
+const bufLen=()=>+LS.buf||60;
+const bufSize=()=>Math.min(120,Math.max(60,bufLen()))*1e6;  // 内存封顶 120MB，选 10 分钟也不会把手机撑爆
 function bufPanel(){const p=$('#bufset'),b=bufLen();
   p.innerHTML='<div class="srow"><b style="flex:1">预先缓冲多长时间</b></div><div class="srow" style="flex-wrap:wrap">'+
     BUFS.map(([v,t])=>`<button data-b="${v}" class="${v===b?'on':''}">${t}</button>`).join('')+
@@ -961,7 +1023,7 @@ function bufPanel(){const p=$('#bufset'),b=bufLen();
 $('#bbuf').onclick=()=>{const p=$('#bufset');if(p.style.display==='none'){bufPanel();p.style.display='block'}else p.style.display='none'};
 $('#bufset').onclick=e=>{if(e.target.id==='bnoad'){LS.noad=adOn()?'0':'1';bufPanel();setSt(adOn()?'去广告已开启，重新加载本集…':'去广告已关闭，重新加载本集…');if(st.vod)play(st.from,st.ep,V.currentTime);return}
   const b=e.target.closest('button[data-b]');if(!b)return;LS.buf=b.dataset.b;
-  if(hls){hls.config.maxBufferLength=bufLen();hls.config.maxMaxBufferLength=Math.max(600,bufLen()*2)}
+  if(hls){hls.config.maxBufferLength=bufLen();hls.config.maxMaxBufferLength=Math.max(600,bufLen()*2);hls.config.maxBufferSize=bufSize()}
   bufPanel();setSt('缓冲已设为 '+b.textContent)};
 setInterval(()=>{if(st.vod&&!V.paused)saveHist()},10000);
 V.addEventListener('pause',()=>saveHist());

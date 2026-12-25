@@ -234,6 +234,11 @@ reset_auth() {
 
 # ---------------- 域名 + HTTPS（nginx 反代） ----------------
 v6() { [ -s /proc/net/if_inet6 ] && echo "$1"; }
+nginx_new_http2() {  # nginx >= 1.25.1 用 http2 on;，老版本用 listen ... http2
+  local v; v=$(nginx -v 2>&1 | sed -n 's#.*nginx/\([0-9]*\.[0-9]*\.[0-9]*\).*#\1#p')
+  [ -n "$v" ] && [ "$(printf '%s\n1.25.1\n' "$v" | sort -V | head -1)" = "1.25.1" ]
+}
+up_name() { echo "ys_${1#ys-}_up"; }  # upstream 名字（keepalive 连接池用）
 listener() { ss -ltnpH "sport = :$1" 2>/dev/null | grep -oP 'users:\(\("\K[^"]+' | head -1; }
 nginx_stream_on() { local p=$1; grep -rsE "^\s*stream\s*\{" /etc/nginx/nginx.conf /etc/nginx/conf.d /etc/nginx/modules-enabled >/dev/null 2>&1 && grep -rsE "listen\s+(\[::\]:)?$p\b" /etc/nginx/stream* /etc/nginx/nginx.conf 2>/dev/null | grep -q .; }
 
@@ -278,10 +283,11 @@ write_80() {  # 只写 80 端口（证书验证 + 跳转/直接反代）
   if [ "$mode" = redirect ]; then
     loc="return 301 https://\$host$( [ "$hp" = 443 ] || echo ":$hp")\$request_uri;"
   else
-    loc="proxy_pass http://127.0.0.1:$up; proxy_set_header Host \$http_host; proxy_set_header X-Real-IP \$remote_addr; proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto \$scheme; proxy_buffering off; proxy_read_timeout 300s; client_max_body_size 10m;"
+    loc="proxy_pass http://$(up_name "$name"); proxy_http_version 1.1; proxy_set_header Connection \"\"; proxy_set_header Host \$http_host; proxy_set_header X-Real-IP \$remote_addr; proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto \$scheme; proxy_buffering off; proxy_read_timeout 300s; client_max_body_size 10m;"
   fi
   cat > "/etc/nginx/conf.d/$name.conf" <<EOF
 # 由 ys 生成，勿手改（ys 菜单可删除）
+upstream $(up_name "$name") { server 127.0.0.1:$up; keepalive 32; }
 server {
     listen 80;
 $(v6 "    listen [::]:80;")
@@ -401,17 +407,27 @@ setup_domain() {  # $1=web|danmu
   # 网页播放器 80 跳 https；弹幕 80 也直接反代（老电视盒子不支持 https 也能用）
   [ $http80 = 1 ] && { [ "$kind" = web ] && write_80 "$name" "$d" "$up" redirect "$hp" || write_80 "$name" "$d" "$up" proxy "$hp"; }
   [ $http80 = 1 ] || : > "/etc/nginx/conf.d/$name.conf"
+  grep -q "upstream $(up_name "$name")" "/etc/nginx/conf.d/$name.conf" 2>/dev/null || \
+    echo "upstream $(up_name "$name") { server 127.0.0.1:$up; keepalive 32; }" >> "/etc/nginx/conf.d/$name.conf"
+  local h2listen="" h2on=""
+  if nginx_new_http2; then h2on="    http2 on;"; else h2listen=" http2"; fi
   cat >> "/etc/nginx/conf.d/$name.conf" <<EOF
 server {
-    listen $hp ssl;
-$(v6 "    listen [::]:$hp ssl;")
+    listen $hp ssl$h2listen;
+$(v6 "    listen [::]:$hp ssl$h2listen;")
+$h2on
     server_name $d;
     ssl_certificate $CERT;
     ssl_certificate_key $KEY;
     ssl_protocols TLSv1.2 TLSv1.3;
     client_max_body_size 10m;
+    gzip on;
+    gzip_types application/vnd.apple.mpegurl application/json text/html application/javascript text/css;
+    gzip_min_length 1024;
     location / {
-        proxy_pass http://127.0.0.1:$up;
+        proxy_pass http://$(up_name "$name");
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
         proxy_set_header Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;

@@ -7,7 +7,7 @@
 支持：腾讯视频(qq) / 爱奇艺(qiyi) / 芒果TV(imgo) / B站番剧(bilibili1) / 优酷(youku)
       巴哈姆特动画疯(baha，台湾动漫) / B站搬运视频(biliv，台综港综等 360 搜不到的节目)
 """
-VERSION = "2.5.34"  # 2.5.34: tgweb 的 install.sh、tg update 改为从 hyp3699/kknnuonmkk 下载，与原仓库无关；2.5.33: tgweb 从机器人搜索结果点进频道，直接定位到那条视频（原来只往回翻 300 条，老消息找不到就停在最新）；跳过去后底部可“加载更新的消息”或“回到最新”；2.5.32: tgweb 机器人：按名字能搜到；“加入”改成“开始”（发 /start），没聊过的机器人聊天页有“开始”按钮；在 Telegram App 里刚聊过的机器人/刚加的频道，网页“所有频道”15 秒内就显示（原来最多等 5 分钟）；2.5.31: tgweb 加密播放预取：同时 2 段在下载（下一段后台下好直接解），手机内存缓存最近 128MB 解好的画面，回看、重开同一个视频不再重新下（只放内存，不写硬盘）；2.5.30: tgweb 加密播放每次第一段 2MB（起播快），后面每段 8MB（TG_ENC_CAP_MB 可调 1~32），SW 给浏览器的单次响应放大到 32MB，少了很多串行请求；2.5.29: tgweb 清晰度按钮移到屏幕最下边最右边；2.5.28: tgweb 播放器加清晰度按钮（原画 + Telegram 转好的低清版本，默认原画，选过的其它视频也默认用）；2.5.27: 采集站测试分直连（手机→站）和代理（VPS/节点→站），两个都不通才算失效；2.5.26: 添加节点、配置管理改弹出窗口；去掉编辑配置提示；2.5.25: 每个配置单独“管理”按钮，展开/收起；2.5.24: 配置自动更新加开关；2.5.23: 设置里配置分“使用”和“管理”：远程配置下载后保存在 VPS，可编辑（立即生效）、删除、立即更新、自动更新间隔；添加的配置里也能删失效站；2.5.22: 配置里删掉的采集站刷新网页就消失（原来添加的配置缓存 30 分钟，GitHub raw 还有 5 分钟缓存）；2.5.21: 去广告三处边界：两 CDN 路径只有 2-3 层也能认出是同一片；0.ts…10000.ts 顺序编号不再因文件名变长误删；删掉的段里有 KEY/MAP 时补给后面的正片；主列表套子列表的站状态栏也显示“已去掉广告”；2.5.20: 去广告修误删：同一片分片放在两个 CDN 域名、路径前缀不同（牛牛 /202611/… 与 /yyv14/202611/…）时，另一半被当广告删掉约 5 分钟，现在只比最后 4 层目录；2.5.19: tgweb 预读默认 8MB；2.5.18: 视频分片硬盘缓存 500MB（哈哈 /px 代理的分片 + tgweb 512KB 块，满了删最久没用的）；tgweb 播放时后台预读后面 4MB；2.5.17: tgweb 缓冲灰条按真实已缓冲的几段画（原来只画到最后一段终点，跳过没加载的地方也显示灰色）；2.5.16: 哈哈播放器滑动提示兜底收起 1.5→0.9 秒；2.5.15: tgweb 滑动提示自动收起 1.2→0.9 秒（用户要求）；2.5.14: tgweb 滑动提示 1.2 秒无触摸自动收起（不靠 touchend）；2.5.13: tgweb 滑动提示松手 0.8 秒兜底收起；2.5.12: tgweb 手机滑动快进只走 touch 事件，修提示时有时无；2.5.11: ys 14 菜单第 8 项显示当前并行下载数（原来写死“默认 2/4”，改完看着像没生效）；2.5.10: tgweb 加密播放“加载慢”与角标 🔒/⚠ 反复跳变：/api/blob 也接起播头缓存（512KB，原来只有明文 /stream 用，探测/跳尾读 moov/回开头不用再重走 Telegram）；下载并发名额按并行数放宽（至少 6，浏览器起播同时开的那几条探测不会把要 moov 的那条挤在后面等）；单块下载瞬断（读超时/连接重置/空块）原位重试 2 次（0.4s、1.2s），不再一断就断流；SW 冷启动时密钥和元数据并行拉；一段流中途断了原位续传 1 次（只有「自动选择」才换域名并拉黑断掉的域名，指定 CDN/直连/节点原位重试绝不回退主域名），重试成功不报错、角标不再无故闪“加密失败”；SW 每 1.5 秒发一次进展心跳，页面起播超时从 15 秒放宽到 35 秒且收到心跳就重新计时，真没数据才写“加密超时（加载慢，仍在等待）”；哈哈反代 tgweb 改成每线程独立 requests.Session（并发拉帧流不再互相抢连接、被对方关掉），/api/blob 返回 X-Blob-S: auth 时自动重登重试一次，客户端断开就关掉上游连接；tgweb 并行下载默认改为 4（原来 2，docker-compose / .env.example / tg / ys 新建 .env 的默认值与提示一起改，tg set-parallel 仍可改 1-4）；2.5.9: tgweb 调播放器位置的 − / ＋ 移到底部收藏左边（收藏、关闭位置不动），去掉“离底”字样，每按一下 1%；2.5.8: tgweb 播放器顶部 − / ＋ 调播放器离屏幕底部距离（每次 5%，0~70%，默认 35%，记在本机）；2.5.7: tgweb 收藏按钮和关闭并排不再挤成竖条；播放器默认上移到框底离屏幕底 35%，竖屏视频上面放不下时才往下移刚好露全；2.5.6: tgweb 播放器位置固定（框底贴离屏幕底 15%，打开到加载完进度条不再往上跳，竖屏视频不再被顶出屏幕挡半截）；tgweb 视频收藏（播放器“☆ 收藏”，顶栏退出账号左边“⭐ 收藏”列表：播放、打开原消息、复制链接、取消收藏，服务器 data/favorites.json 保存）；2.5.5: tgweb 机器人和私聊里加“清空消息”（像 TG 客户端清空历史记录，对话保留；私聊可勾选同时为对方删除）；2.5.4: tgweb 从链接进别的频道、进评论区，返回后原页面不再重新加载（内容、滚动位置、已加载的更早消息都原样恢复，新消息照常轮询出现）；回到全部频道列表也停在原位置；2.5.3: 采集站加密 mp4（/pv/ 由 /pvsw.js 解密）接入 CDN——按 🌐 里选的“视频走哪里”挑域名、走 CDN 带 ?pt= 票据、第一跳成功也把实际域名告诉网页；SW 闲置被系统回收后从 CacheStorage 读回 CDN 配置，退出登录清掉钥匙和票据；只有「自动选择」才自动切换线路——选「直连」「节点」「指定 CDN」播放失败都不再自动切换（采集站 m3u8/mp4 与 tgweb 明文流、加密帧流一致：指定 CDN 失败就报错，不偷着退回主域名）；2.5.2: 修 tgweb 走 CDN 的 5 处 + tgweb 刚启动看不到选项：①角标看不到当前域名——SW 第一跳就成功时不发通知，切回主域名也不清旧名字（现在拿到可用响应就告诉页面实际走的哪个域名）；②SW 闲置被系统回收后丢 CDN 选择，悄悄退回主域名（cdnState 存进 CacheStorage，新实例发请求前读回来；页面推过新配置绝不拿旧缓存覆盖；退出登录一并清掉）；③进 tgweb 页面就先注册并检查新版 sw.js（以前只在播放时注册，更新后第一次播还在用旧 SW）；④角标点不开 🌐——它落在 <video> 区域里被滑动/长按的手势拦截吞了点击；⑤tgweb 模式下 CDN 配置不再等采集站加载完才取（点播时域名和票据已经就绪）；⑥重启/更新 tgweb 后网页十几秒里看不到 tgweb 选项（服务器把“不在运行”也缓存 10 秒，现在不缓存了，网页进页面用 ?f=1 强制实时探）；2.5.1: tgweb 视频也能选 CDN 域名（🌐 里选的走哪里同步给 tgweb，加密流/明文流都按 CDN 走，卡了/失败了自动换下一个域名，角标显示当前走的域名）；修 2.5.0：先取加密会话再取 CDN 票据（否则 PT 签成空会话，CDN 上 401）；指定 CDN 在冷却期内不再被选中；加密 m3u8 分片重连不再丢 #u=；🌐「视频走哪里」弹窗在播放页挪到播放器下方、不再挡住画面；左右滑快进快退/上下滑调音量的提示框最多 1.5 秒自动收起（换集、退出播放页、切后台也一并清理）；2.5.0: 搜索框左边 🌐 也打开同一个“视频走哪里”弹窗；弹窗居中上移、选完自动关；指定 CDN 失败也自动换回主域名；2.4.9: 设置 → 添加节点里可加 CDN 域名（可备注名字，如 CF、AWS）；播放页“代理”弹窗可选 直连/自动/指定节点/指定 CDN，自动时视频卡了或失败按分片无缝换另一个域名；2.4.8: 配了域名并选只允许域名后，哈哈影视用 IP 打开会被拒绝（只管哈哈，服务器 IP 给别的项目用不受影响；撤销 2.4.7 的全局拒绝）；2.4.6: tgweb 代码在哈哈仓库自己保存一份（filer/tgweb），安装和更新只从这里拉；2.4.5: 采集站加密改成 tgweb 那套（AES-256、每次登录一把钥匙、退出作废、每次响应随机 nonce）；tgweb 滑动快进快退提示改成哈哈的样式；2.4.4: 加密开着时全部视频强制加密播放（不管代理开关），mp4 也加密（Service Worker 解密）；2.4.3: 加密播放时状态栏显示“🔒已加密”；2.4.2: 设置页加密开关（代理播放的采集站视频和 tgweb 视频都加密）；tgweb 里去掉“退出网页登录”；ys 8 重置账号密码改为随机 16-24 位（大小写+数字+符号）；2.4.1: tgweb 不再随安装自动装，只在 ys 14 手动安装；2.4.0: 集成 tgweb（TG 频道视频）：ys 14 安装（Docker，跳过 api_id/hash），网页左上角配置框切到 tgweb，用哈哈的登录；ys 14 管理 tgweb；设置页加退出登录；2.3.2: FH 等短片重复插播段也去掉；2.3.1: 去广告规则按 80 多个采集站 370 个视频校准，修 2.3.0 误删正片的问题；2.3.0: 去广告识别随机文件名的站（如 FH）；2.2.9: 去广告（过滤 m3u8 插播段，缓冲面板可关）；全屏方向按正片，不跟广告转；2.2.8: 集数正序/倒序按钮；弹幕不重叠（满了就不显示）；2.2.7: 名字改“哈哈”；首页分类栏下滑时固定；2.2.6: 全屏左上显示片名和集数；播放器下方显示正在播第几集+上一集/下一集；2.2.5: 手动代理播放失败自动退回直连；代理修 gzip 长度；日志记被拒的视频服务器；2.2.4: 点集数不再自动全屏；换源接着当前集和进度；同一集弹幕换源不重新拉；2.2.3: 进搜索页清空搜索框；播放页播放框固定不随页面滚动；2.2.2: 搜索/换源结果边搜边存（没搜完刷新也在，可继续搜）；2.2.1: 搜索页返回按钮写“返回”；2.2.0: 搜索页返回按钮加宽 3 倍；2.1.9: 保存的搜索结果按配置 id+关键词，不再因站列表变化失效；2.1.8: 搜索页显示已保存的关键词，点了直接看；刷新后恢复上次搜索；换源可停止；2.1.7: 换源结果上限 1000 部/10 天；🔍搜索页结果也保存（Q_MAX=300/10 天），可重新搜索；2.1.6: 自带进度条（点画面出现）；换源结果按片名保存在服务器（上限 ALT_MAX=500，ALT_DAYS=7 天），切换采集站后结果面板保留；2.1.5: 全屏按视频宽高定横竖屏；2.1.4: 全屏 ⏮ 选集 ⏭ 移到屏幕正中间；2.1.3: 去掉播放框右上角全屏按钮；左右滑快进快退整屏有效（含页面下半空白处）；2.1.2: 左右滑快进快退整个播放页都有效（集数/线路列表除外），音量只在播放框；2.1.1: 上下滑调音量恢复全屏和不全屏都有效；2.1.0: 左右滑快进快退照搬油猴 shipin5.0，金色提示框；2.0.9: 播放页全屏按钮改成占两行的方形图标按钮；2.0.8: 去掉双击快进快退；隐藏浏览器自带全屏，播放器框右上角自己的全屏按钮（全屏后能看到上下集/选集）；⏮ 选集 ⏭ 挨在一起放底部中间；2.0.7: 上一集/下一集/选集只在全屏时出现；2.0.6: 点正片/第几集直接全屏，当前集不重播；2.0.5: 播放器框内上一集/下一集/选集、上下滑调音量、双击两侧快退快进 10 秒（中间暂停）；按钮两排固定大小；缓冲设置；去掉下一集按钮；2.0.4: 修播放页返回：加载/换线路/自动换源途中返回会被拉回播放页；首次打开的页面返回直接回首页；2.0.3: 采集站下拉框固定 29% 宽（原 38% 缩 25%）；2.0.2: 首页“记录”不换行；2.0.1: 节点切换按钮（自动切换/指定节点/不用），视频代理也自动换节点；2.0.0: 网页设置里可添加出口节点（vless/vmess/trojan/ss/hy2/tuic 链接或 sing-box JSON，内置单独的 sing-box 进程），采集站直连失败自动走节点（或全部走节点），视频代理也可走节点；1.9.9: 网页支持 type 3 的通用 XPath 规则站（csp_XPath/XPathMac/XPathFilter/XPathMacFilter，Python 引擎；播放页能取到直链才能播）；1.9.8: 配置开头 //注释、行首 # 注释也能读；1.9.7: 不再保存明文密码（旧文件自动删除）、/px 和 /api/probe 只能访问公网（每次跳转都查）、代理并发限制（总 32、每 IP 12）、2525 每 IP 每分钟 240 次；1.9.6: 账号无效时网页拒绝访问、代理按内容识别 m3u8、/api/probe 判断视频类型、播放器错误恢复与续播修正、弹幕跟随倍速；部署脚本原子更新+回滚；1.9.5: 网络中断自动重试+重试按钮、弹幕设置（区域/透明度/字号/速度/数量/偏移/顶底彩色）；1.9.4: 搜索停止按钮、换源面板、自动换线路/采集站、显示当前采集站、20 秒连接超时；1.9.3: 网页支持 type 4（T4 远程接口，含播放解析与请求头）；1.9.2: 配置解析对齐 OK影视（xxxxxxxx** 图片配置、2423 AES 加密配置、;pk;KEY 配置、地址可不带 http://）；1.9.1: 播放记录按片名合并（不同配置/采集站的同一部只留一条，换站继续播）；1.9.0: 网页多配置（像 OK影视 一样添加配置地址，每个配置单独一类，支持图片藏配置/多仓）、聚合搜索；1.8.0: 网页设置(添加/删除/测试采集站、编辑 jjoo.json)、IP 访问限制(白名单/黑名单)、ys 可查看账号密码； 1.7.0: 网页播放器账号密码登录、播放记录(服务器保存，多设备同步)、/sub/jjoo.json 弹幕地址跟随访问域名； 1.6.0: 内置精简网页播放器(端口3003：选采集站/分类/站内搜索/播放+弹幕)； 1.5.0: 兼容弹弹play/danmu_api 接口(MoonTVPlus 网页播放器可直接用)，/sub/ 提供采集站配置文件； 1.4.1: 1.4.1: [代理]整集条目排最前(App 内置抓取器部分平台只拉到第1分钟)； 1.4.0: 新增巴哈姆特动画疯(台湾动漫)、B站搬运视频(台综/港综等)； 1.3.0: 新增优酷弹幕(mtop 签名)； 1.2.0: 先返回平台原始播放页(App 内置抓取器直连拉弹幕)，再返回本服务代理 XML
+VERSION = "2.5.35"  # 2.5.35: 播放加速全套：续播直接从进度处下（不再先下 0 秒分片）、缓冲默认 60 秒且改档同步上限/回看缓冲封顶、慢但不报错时自动换 CDN/直连↔代理/线路/采集站（吞吐看门狗）、下一集提前预热、服务端预取后续分片+VOD 播放列表缓存、/px 专用大连接池、DNS 与节点配置缓存、直连失败记 90 秒不再每集重试、加密分片 Range 状态修复、分片断流 Range 续传、mp4 片头缓存、nginx http2+keepalive+gzip；2.5.34: tgweb 的 install.sh、tg update 改为从 hyp3699/kknnuonmkk 下载，与原仓库无关；2.5.33: tgweb 从机器人搜索结果点进频道，直接定位到那条视频（原来只往回翻 300 条，老消息找不到就停在最新）；跳过去后底部可“加载更新的消息”或“回到最新”；2.5.32: tgweb 机器人：按名字能搜到；“加入”改成“开始”（发 /start），没聊过的机器人聊天页有“开始”按钮；在 Telegram App 里刚聊过的机器人/刚加的频道，网页“所有频道”15 秒内就显示（原来最多等 5 分钟）；2.5.31: tgweb 加密播放预取：同时 2 段在下载（下一段后台下好直接解），手机内存缓存最近 128MB 解好的画面，回看、重开同一个视频不再重新下（只放内存，不写硬盘）；2.5.30: tgweb 加密播放每次第一段 2MB（起播快），后面每段 8MB（TG_ENC_CAP_MB 可调 1~32），SW 给浏览器的单次响应放大到 32MB，少了很多串行请求；2.5.29: tgweb 清晰度按钮移到屏幕最下边最右边；2.5.28: tgweb 播放器加清晰度按钮（原画 + Telegram 转好的低清版本，默认原画，选过的其它视频也默认用）；2.5.27: 采集站测试分直连（手机→站）和代理（VPS/节点→站），两个都不通才算失效；2.5.26: 添加节点、配置管理改弹出窗口；去掉编辑配置提示；2.5.25: 每个配置单独“管理”按钮，展开/收起；2.5.24: 配置自动更新加开关；2.5.23: 设置里配置分“使用”和“管理”：远程配置下载后保存在 VPS，可编辑（立即生效）、删除、立即更新、自动更新间隔；添加的配置里也能删失效站；2.5.22: 配置里删掉的采集站刷新网页就消失（原来添加的配置缓存 30 分钟，GitHub raw 还有 5 分钟缓存）；2.5.21: 去广告三处边界：两 CDN 路径只有 2-3 层也能认出是同一片；0.ts…10000.ts 顺序编号不再因文件名变长误删；删掉的段里有 KEY/MAP 时补给后面的正片；主列表套子列表的站状态栏也显示“已去掉广告”；2.5.20: 去广告修误删：同一片分片放在两个 CDN 域名、路径前缀不同（牛牛 /202611/… 与 /yyv14/202611/…）时，另一半被当广告删掉约 5 分钟，现在只比最后 4 层目录；2.5.19: tgweb 预读默认 8MB；2.5.18: 视频分片硬盘缓存 500MB（哈哈 /px 代理的分片 + tgweb 512KB 块，满了删最久没用的）；tgweb 播放时后台预读后面 4MB；2.5.17: tgweb 缓冲灰条按真实已缓冲的几段画（原来只画到最后一段终点，跳过没加载的地方也显示灰色）；2.5.16: 哈哈播放器滑动提示兜底收起 1.5→0.9 秒；2.5.15: tgweb 滑动提示自动收起 1.2→0.9 秒（用户要求）；2.5.14: tgweb 滑动提示 1.2 秒无触摸自动收起（不靠 touchend）；2.5.13: tgweb 滑动提示松手 0.8 秒兜底收起；2.5.12: tgweb 手机滑动快进只走 touch 事件，修提示时有时无；2.5.11: ys 14 菜单第 8 项显示当前并行下载数（原来写死“默认 2/4”，改完看着像没生效）；2.5.10: tgweb 加密播放“加载慢”与角标 🔒/⚠ 反复跳变：/api/blob 也接起播头缓存（512KB，原来只有明文 /stream 用，探测/跳尾读 moov/回开头不用再重走 Telegram）；下载并发名额按并行数放宽（至少 6，浏览器起播同时开的那几条探测不会把要 moov 的那条挤在后面等）；单块下载瞬断（读超时/连接重置/空块）原位重试 2 次（0.4s、1.2s），不再一断就断流；SW 冷启动时密钥和元数据并行拉；一段流中途断了原位续传 1 次（只有「自动选择」才换域名并拉黑断掉的域名，指定 CDN/直连/节点原位重试绝不回退主域名），重试成功不报错、角标不再无故闪“加密失败”；SW 每 1.5 秒发一次进展心跳，页面起播超时从 15 秒放宽到 35 秒且收到心跳就重新计时，真没数据才写“加密超时（加载慢，仍在等待）”；哈哈反代 tgweb 改成每线程独立 requests.Session（并发拉帧流不再互相抢连接、被对方关掉），/api/blob 返回 X-Blob-S: auth 时自动重登重试一次，客户端断开就关掉上游连接；tgweb 并行下载默认改为 4（原来 2，docker-compose / .env.example / tg / ys 新建 .env 的默认值与提示一起改，tg set-parallel 仍可改 1-4）；2.5.9: tgweb 调播放器位置的 − / ＋ 移到底部收藏左边（收藏、关闭位置不动），去掉“离底”字样，每按一下 1%；2.5.8: tgweb 播放器顶部 − / ＋ 调播放器离屏幕底部距离（每次 5%，0~70%，默认 35%，记在本机）；2.5.7: tgweb 收藏按钮和关闭并排不再挤成竖条；播放器默认上移到框底离屏幕底 35%，竖屏视频上面放不下时才往下移刚好露全；2.5.6: tgweb 播放器位置固定（框底贴离屏幕底 15%，打开到加载完进度条不再往上跳，竖屏视频不再被顶出屏幕挡半截）；tgweb 视频收藏（播放器“☆ 收藏”，顶栏退出账号左边“⭐ 收藏”列表：播放、打开原消息、复制链接、取消收藏，服务器 data/favorites.json 保存）；2.5.5: tgweb 机器人和私聊里加“清空消息”（像 TG 客户端清空历史记录，对话保留；私聊可勾选同时为对方删除）；2.5.4: tgweb 从链接进别的频道、进评论区，返回后原页面不再重新加载（内容、滚动位置、已加载的更早消息都原样恢复，新消息照常轮询出现）；回到全部频道列表也停在原位置；2.5.3: 采集站加密 mp4（/pv/ 由 /pvsw.js 解密）接入 CDN——按 🌐 里选的“视频走哪里”挑域名、走 CDN 带 ?pt= 票据、第一跳成功也把实际域名告诉网页；SW 闲置被系统回收后从 CacheStorage 读回 CDN 配置，退出登录清掉钥匙和票据；只有「自动选择」才自动切换线路——选「直连」「节点」「指定 CDN」播放失败都不再自动切换（采集站 m3u8/mp4 与 tgweb 明文流、加密帧流一致：指定 CDN 失败就报错，不偷着退回主域名）；2.5.2: 修 tgweb 走 CDN 的 5 处 + tgweb 刚启动看不到选项：①角标看不到当前域名——SW 第一跳就成功时不发通知，切回主域名也不清旧名字（现在拿到可用响应就告诉页面实际走的哪个域名）；②SW 闲置被系统回收后丢 CDN 选择，悄悄退回主域名（cdnState 存进 CacheStorage，新实例发请求前读回来；页面推过新配置绝不拿旧缓存覆盖；退出登录一并清掉）；③进 tgweb 页面就先注册并检查新版 sw.js（以前只在播放时注册，更新后第一次播还在用旧 SW）；④角标点不开 🌐——它落在 <video> 区域里被滑动/长按的手势拦截吞了点击；⑤tgweb 模式下 CDN 配置不再等采集站加载完才取（点播时域名和票据已经就绪）；⑥重启/更新 tgweb 后网页十几秒里看不到 tgweb 选项（服务器把“不在运行”也缓存 10 秒，现在不缓存了，网页进页面用 ?f=1 强制实时探）；2.5.1: tgweb 视频也能选 CDN 域名（🌐 里选的走哪里同步给 tgweb，加密流/明文流都按 CDN 走，卡了/失败了自动换下一个域名，角标显示当前走的域名）；修 2.5.0：先取加密会话再取 CDN 票据（否则 PT 签成空会话，CDN 上 401）；指定 CDN 在冷却期内不再被选中；加密 m3u8 分片重连不再丢 #u=；🌐「视频走哪里」弹窗在播放页挪到播放器下方、不再挡住画面；左右滑快进快退/上下滑调音量的提示框最多 1.5 秒自动收起（换集、退出播放页、切后台也一并清理）；2.5.0: 搜索框左边 🌐 也打开同一个“视频走哪里”弹窗；弹窗居中上移、选完自动关；指定 CDN 失败也自动换回主域名；2.4.9: 设置 → 添加节点里可加 CDN 域名（可备注名字，如 CF、AWS）；播放页“代理”弹窗可选 直连/自动/指定节点/指定 CDN，自动时视频卡了或失败按分片无缝换另一个域名；2.4.8: 配了域名并选只允许域名后，哈哈影视用 IP 打开会被拒绝（只管哈哈，服务器 IP 给别的项目用不受影响；撤销 2.4.7 的全局拒绝）；2.4.6: tgweb 代码在哈哈仓库自己保存一份（filer/tgweb），安装和更新只从这里拉；2.4.5: 采集站加密改成 tgweb 那套（AES-256、每次登录一把钥匙、退出作废、每次响应随机 nonce）；tgweb 滑动快进快退提示改成哈哈的样式；2.4.4: 加密开着时全部视频强制加密播放（不管代理开关），mp4 也加密（Service Worker 解密）；2.4.3: 加密播放时状态栏显示“🔒已加密”；2.4.2: 设置页加密开关（代理播放的采集站视频和 tgweb 视频都加密）；tgweb 里去掉“退出网页登录”；ys 8 重置账号密码改为随机 16-24 位（大小写+数字+符号）；2.4.1: tgweb 不再随安装自动装，只在 ys 14 手动安装；2.4.0: 集成 tgweb（TG 频道视频）：ys 14 安装（Docker，跳过 api_id/hash），网页左上角配置框切到 tgweb，用哈哈的登录；ys 14 管理 tgweb；设置页加退出登录；2.3.2: FH 等短片重复插播段也去掉；2.3.1: 去广告规则按 80 多个采集站 370 个视频校准，修 2.3.0 误删正片的问题；2.3.0: 去广告识别随机文件名的站（如 FH）；2.2.9: 去广告（过滤 m3u8 插播段，缓冲面板可关）；全屏方向按正片，不跟广告转；2.2.8: 集数正序/倒序按钮；弹幕不重叠（满了就不显示）；2.2.7: 名字改“哈哈”；首页分类栏下滑时固定；2.2.6: 全屏左上显示片名和集数；播放器下方显示正在播第几集+上一集/下一集；2.2.5: 手动代理播放失败自动退回直连；代理修 gzip 长度；日志记被拒的视频服务器；2.2.4: 点集数不再自动全屏；换源接着当前集和进度；同一集弹幕换源不重新拉；2.2.3: 进搜索页清空搜索框；播放页播放框固定不随页面滚动；2.2.2: 搜索/换源结果边搜边存（没搜完刷新也在，可继续搜）；2.2.1: 搜索页返回按钮写“返回”；2.2.0: 搜索页返回按钮加宽 3 倍；2.1.9: 保存的搜索结果按配置 id+关键词，不再因站列表变化失效；2.1.8: 搜索页显示已保存的关键词，点了直接看；刷新后恢复上次搜索；换源可停止；2.1.7: 换源结果上限 1000 部/10 天；🔍搜索页结果也保存（Q_MAX=300/10 天），可重新搜索；2.1.6: 自带进度条（点画面出现）；换源结果按片名保存在服务器（上限 ALT_MAX=500，ALT_DAYS=7 天），切换采集站后结果面板保留；2.1.5: 全屏按视频宽高定横竖屏；2.1.4: 全屏 ⏮ 选集 ⏭ 移到屏幕正中间；2.1.3: 去掉播放框右上角全屏按钮；左右滑快进快退整屏有效（含页面下半空白处）；2.1.2: 左右滑快进快退整个播放页都有效（集数/线路列表除外），音量只在播放框；2.1.1: 上下滑调音量恢复全屏和不全屏都有效；2.1.0: 左右滑快进快退照搬油猴 shipin5.0，金色提示框；2.0.9: 播放页全屏按钮改成占两行的方形图标按钮；2.0.8: 去掉双击快进快退；隐藏浏览器自带全屏，播放器框右上角自己的全屏按钮（全屏后能看到上下集/选集）；⏮ 选集 ⏭ 挨在一起放底部中间；2.0.7: 上一集/下一集/选集只在全屏时出现；2.0.6: 点正片/第几集直接全屏，当前集不重播；2.0.5: 播放器框内上一集/下一集/选集、上下滑调音量、双击两侧快退快进 10 秒（中间暂停）；按钮两排固定大小；缓冲设置；去掉下一集按钮；2.0.4: 修播放页返回：加载/换线路/自动换源途中返回会被拉回播放页；首次打开的页面返回直接回首页；2.0.3: 采集站下拉框固定 29% 宽（原 38% 缩 25%）；2.0.2: 首页“记录”不换行；2.0.1: 节点切换按钮（自动切换/指定节点/不用），视频代理也自动换节点；2.0.0: 网页设置里可添加出口节点（vless/vmess/trojan/ss/hy2/tuic 链接或 sing-box JSON，内置单独的 sing-box 进程），采集站直连失败自动走节点（或全部走节点），视频代理也可走节点；1.9.9: 网页支持 type 3 的通用 XPath 规则站（csp_XPath/XPathMac/XPathFilter/XPathMacFilter，Python 引擎；播放页能取到直链才能播）；1.9.8: 配置开头 //注释、行首 # 注释也能读；1.9.7: 不再保存明文密码（旧文件自动删除）、/px 和 /api/probe 只能访问公网（每次跳转都查）、代理并发限制（总 32、每 IP 12）、2525 每 IP 每分钟 240 次；1.9.6: 账号无效时网页拒绝访问、代理按内容识别 m3u8、/api/probe 判断视频类型、播放器错误恢复与续播修正、弹幕跟随倍速；部署脚本原子更新+回滚；1.9.5: 网络中断自动重试+重试按钮、弹幕设置（区域/透明度/字号/速度/数量/偏移/顶底彩色）；1.9.4: 搜索停止按钮、换源面板、自动换线路/采集站、显示当前采集站、20 秒连接超时；1.9.3: 网页支持 type 4（T4 远程接口，含播放解析与请求头）；1.9.2: 配置解析对齐 OK影视（xxxxxxxx** 图片配置、2423 AES 加密配置、;pk;KEY 配置、地址可不带 http://）；1.9.1: 播放记录按片名合并（不同配置/采集站的同一部只留一条，换站继续播）；1.9.0: 网页多配置（像 OK影视 一样添加配置地址，每个配置单独一类，支持图片藏配置/多仓）、聚合搜索；1.8.0: 网页设置(添加/删除/测试采集站、编辑 jjoo.json)、IP 访问限制(白名单/黑名单)、ys 可查看账号密码； 1.7.0: 网页播放器账号密码登录、播放记录(服务器保存，多设备同步)、/sub/jjoo.json 弹幕地址跟随访问域名； 1.6.0: 内置精简网页播放器(端口3003：选采集站/分类/站内搜索/播放+弹幕)； 1.5.0: 兼容弹弹play/danmu_api 接口(MoonTVPlus 网页播放器可直接用)，/sub/ 提供采集站配置文件； 1.4.1: 1.4.1: [代理]整集条目排最前(App 内置抓取器部分平台只拉到第1分钟)； 1.4.0: 新增巴哈姆特动画疯(台湾动漫)、B站搬运视频(台综/港综等)； 1.3.0: 新增优酷弹幕(mtop 签名)； 1.2.0: 先返回平台原始播放页(App 内置抓取器直连拉弹幕)，再返回本服务代理 XML
 import os, re, sys, time, json, zlib, html, hmac, secrets, threading, base64, hashlib, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 import requests
@@ -21,6 +21,15 @@ from urllib.parse import quote
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
 S = requests.Session()
 S.headers.update({"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9"})
+# 连接池：requests 默认每主机只有 10 条，/px 并发上限 32，分片会被挤出池反复重建 TCP+TLS。
+# 普通接口（采集站/弹幕）用 S（32 条），视频代理专用 PX_S（64 条），互不抢连接。
+for _sess, _pool in ((S, 32),):
+    _ad = requests.adapters.HTTPAdapter(pool_connections=_pool, pool_maxsize=_pool)
+    _sess.mount("http://", _ad); _sess.mount("https://", _ad)
+PX_S = requests.Session()
+PX_S.headers.update({"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9"})
+_ad = requests.adapters.HTTPAdapter(pool_connections=64, pool_maxsize=64)
+PX_S.mount("http://", _ad); PX_S.mount("https://", _ad)
 POOL = ThreadPoolExecutor(16)
 CACHE, CACHE_TTL, LOCK = {}, 6 * 3600, threading.Lock()
 MAX_DM = int(os.environ.get("MAX_DM", "8000"))
@@ -838,7 +847,20 @@ import socket
 PX_MAX, PX_PER_IP = int(os.environ.get("PX_MAX", "32")), int(os.environ.get("PX_PER_IP", "12"))
 PX_ACT, PXLOCK = {}, threading.Lock()
 
+_DNS_OK, _DNS_LOCK = {}, threading.Lock()  # host -> 到期时间：只缓存“公网”结论 60 秒，省掉每个分片一次同步 DNS
 def host_public(host):
+    host = (host or "").lower()
+    try:  # IP 字面量不用解析
+        a = ipaddress.ip_address(host.split("%")[0])
+        if getattr(a, "ipv4_mapped", None):
+            a = a.ipv4_mapped
+        return a.is_global and not a.is_multicast
+    except ValueError:
+        pass
+    now = time.time()
+    with _DNS_LOCK:
+        if _DNS_OK.get(host, 0) > now:
+            return True
     try:
         infos = socket.getaddrinfo(host, None)
     except Exception:
@@ -852,6 +874,11 @@ def host_public(host):
             a = a.ipv4_mapped
         if not a.is_global or a.is_multicast:
             return False
+    if infos:
+        with _DNS_LOCK:
+            if len(_DNS_OK) > 2000:
+                _DNS_OK.clear()
+            _DNS_OK[host] = now + 60
     return bool(infos)
 
 def safe_get(u, headers, timeout, stream=True, hops=5, proxies=None):
@@ -860,7 +887,7 @@ def safe_get(u, headers, timeout, stream=True, hops=5, proxies=None):
         pu = urllib.parse.urlsplit(u)
         if pu.scheme not in ("http", "https") or not pu.hostname or not host_public(pu.hostname):
             raise ValueError("目标地址不允许（只能访问公网）")
-        r = S.get(u, headers=headers, stream=stream, timeout=timeout, verify=False, allow_redirects=False, proxies=proxies)
+        r = PX_S.get(u, headers=headers, stream=stream, timeout=timeout, verify=False, allow_redirects=False, proxies=proxies)
         if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("Location"):
             u = urllib.parse.urljoin(u, r.headers["Location"])
             r.close()
@@ -875,21 +902,32 @@ SB_DIR = os.path.join(DATA_DIR, "sb")
 NODE_BASE = int(os.environ.get("NODE_PORT", "20810") or 20810)
 NODE = {"proc": None, "sig": None, "err": "", "lock": threading.Lock(), "last": 0}
 NODE_HOSTS = {}  # host -> (到期时间, 节点id)：自动模式下直连失败、走某节点成功的站，记 6 小时
+NODE_BAD = {}  # host -> 到期时间：直连刚失败/被拒，90 秒内先走节点，别每个分片都先等直连超时
 NODE_MODES = ("off", "auto", "fixed")  # 不用 / 自动切换（直连失败依次试节点）/ 指定节点（全部走 active）
 
+NODES_C = [None, None]  # [mtime, 解析结果]：每个分片请求都要读节点配置，不能每次读文件
 def nodes_load():
     try:
-        d = json.load(open(NODES_FILE, encoding="utf-8"))
-        if isinstance(d, dict) and isinstance(d.get("nodes"), list):
-            d.setdefault("mode", "auto"); d.setdefault("active", "")
-            if d["mode"] == "all":
-                d["mode"] = "fixed"
-            if d["mode"] not in NODE_MODES:
-                d["mode"] = "auto"
-            return d
+        mt = os.path.getmtime(NODES_FILE)
     except Exception:
-        pass
-    return {"mode": "auto", "active": "", "nodes": []}
+        return {"mode": "auto", "active": "", "nodes": []}
+    if NODES_C[0] != mt:
+        try:
+            d = json.load(open(NODES_FILE, encoding="utf-8"))
+            if isinstance(d, dict) and isinstance(d.get("nodes"), list):
+                d.setdefault("mode", "auto"); d.setdefault("active", "")
+                if d["mode"] == "all":
+                    d["mode"] = "fixed"
+                if d["mode"] not in NODE_MODES:
+                    d["mode"] = "auto"
+                NODES_C[1] = d
+            else:
+                NODES_C[1] = {"mode": "auto", "active": "", "nodes": []}
+        except Exception:
+            NODES_C[1] = {"mode": "auto", "active": "", "nodes": []}
+        NODES_C[0] = mt
+    # 调用方会改这个 dict（加/删节点），每次给一份拷贝，缓存本体不动
+    return json.loads(json.dumps(NODES_C[1]))
 
 def nodes_save(d):
     tmp = NODES_FILE + ".tmp"
@@ -1180,6 +1218,8 @@ def site_get(url, safe=False, **kw):
         order = [i] + [x for x in order if x != i]
     else:
         NODE_HOSTS.pop(host, None)
+        if NODE_BAD.get(host, 0) > time.time():
+            order = list(range(len(ids))) + [None]  # 直连刚坏过：先节点，直连只作最后兜底
     first, err, tries = None, None, 0
     for idx in order:
         if idx is not None:
@@ -1187,15 +1227,20 @@ def site_get(url, safe=False, **kw):
             if tries > 3:  # 最多试 3 个节点，免得一直卡着
                 break
         try:
-            r = do(idx, (5, timeout) if idx is None and isinstance(timeout, (int, float)) else timeout)
+            # 连接 5 秒、读 timeout 秒：节点也一样，不能一个节点卡满 15+15 秒
+            r = do(idx, (5, timeout) if isinstance(timeout, (int, float)) else timeout)
         except ValueError:
             raise
         except Exception as e:
             err = err or e
+            if idx is None:
+                NODE_BAD[host] = time.time() + 90
             if idx is not None and rem and rem[1] == ids[idx]:
                 NODE_HOSTS.pop(host, None)
             continue
         if not _bad_status(r):
+            if idx is None:
+                NODE_BAD.pop(host, None)
             if idx is not None:
                 if not (rem and rem[1] == ids[idx]):
                     print("[node] via", d["nodes"][idx]["name"], host, flush=True)
@@ -1203,6 +1248,8 @@ def site_get(url, safe=False, **kw):
             if first is not None:
                 _close(first)
             return r
+        if idx is None:
+            NODE_BAD[host] = time.time() + 90
         if first is None:
             first = r
         else:
@@ -2961,30 +3008,40 @@ def api_vod():
         print("[web] vod err", key, ac, repr(e), flush=True)
         return jsonify({"error": str(e)[:200], "list": [], "class": []}), 502
 
+PROBE_C = {}  # (url,头) -> (到期, kind)：同地址换集/重试不用再探一遍源站
 @app.route("/api/probe")
 def api_probe():
     """看一眼播放地址的内容：hls / file / 空（不确定）"""
     u = arg("u")
     if not re.match(r"https?://", u):
         return jsonify({"kind": ""})
+    ck = (u, arg("h"))
+    hit = PROBE_C.get(ck)
+    if hit and hit[0] > time.time():
+        return jsonify({"kind": hit[1]})
     h = {"User-Agent": UA, "Range": "bytes=0-2047"}
     try:
         h.update({str(k): str(v) for k, v in json.loads(arg("h") or "{}").items() if str(k).lower() not in ("host", "range")})
     except Exception:
         pass
     try:
-        r = safe_get(u, h, 6)
+        r = site_get(u, safe=True, headers=h, timeout=6)  # 和正式播放同一条路（自动节点），探得准
         ct = r.headers.get("Content-Type", "").lower()
         b = next(r.iter_content(2048), b"")
         r.close()
     except Exception:
         return jsonify({"kind": ""})
     t = b.lstrip(b"\xef\xbb\xbf \r\n\t")
+    kind = ""
     if t.startswith(b"#EXTM3U") or "mpegurl" in ct:
-        return jsonify({"kind": "hls"})
-    if b[4:8] == b"ftyp" or b[:3] == b"FLV" or b[:4] == b"\x1a\x45\xdf\xa3" or ct.startswith(("video/", "audio/")):
-        return jsonify({"kind": "file"})
-    return jsonify({"kind": ""})
+        kind = "hls"
+    elif b[4:8] == b"ftyp" or b[:3] == b"FLV" or b[:4] == b"\x1a\x45\xdf\xa3" or ct.startswith(("video/", "audio/")):
+        kind = "file"
+    if kind:
+        if len(PROBE_C) > 1000:
+            PROBE_C.clear()
+        PROBE_C[ck] = (time.time() + 300, kind)
+    return jsonify({"kind": kind})
 
 @app.route("/api/play")
 def api_play():
@@ -3136,29 +3193,37 @@ def seg_get(u):
     if not SEG_MAX:
         return None
     n = hashlib.sha1(u.encode()).hexdigest()
-    with _seg_lock:
+    with _seg_lock:  # 锁只护索引，读文件在锁外，慢盘不堵住所有分片
         _seg_load()
         if n not in _seg_idx:
             return None
-        try:
-            with open(os.path.join(SEG_DIR, n), "rb") as f:
-                d = f.read()
-            _seg_idx.move_to_end(n)
-            try:
-                os.utime(os.path.join(SEG_DIR, n))
-            except OSError:
-                pass
-        except OSError:
-            global _seg_size
+        _seg_idx.move_to_end(n)
+    try:
+        with open(os.path.join(SEG_DIR, n), "rb") as f:
+            d = f.read()
+    except OSError:
+        global _seg_size
+        with _seg_lock:
             _seg_size -= _seg_idx.pop(n, 0)
-            return None
+        return None
     i = d.find(b"\n")
     return (d[:i].decode("utf-8", "ignore"), d[i + 1:]) if i >= 0 else None
 
-def seg_put(u, ct, data):
-    global _seg_size
+_seg_writer = ThreadPoolExecutor(1, thread_name_prefix="segw")
+def seg_put(u, ct, data, sync=False):
+    # 默认异步落盘：分片转发完立刻给浏览器 EOF，不等写盘；预取时 sync=True 保证下个请求能命中
     if not SEG_MAX or not data:
         return
+    if sync:
+        _seg_put_sync(u, ct, data)
+    else:
+        try:
+            _seg_writer.submit(_seg_put_sync, u, ct, data)
+        except Exception:
+            pass
+
+def _seg_put_sync(u, ct, data):
+    global _seg_size
     n = hashlib.sha1(u.encode()).hexdigest()
     with _seg_lock:
         _seg_load()
@@ -3166,13 +3231,158 @@ def seg_put(u, ct, data):
             return
         try:
             fp = os.path.join(SEG_DIR, n)
-            with open(fp + ".tmp", "wb") as f:
+            with open(fp + ".tmp" + str(threading.get_ident()), "wb") as f:
                 f.write((ct or "").encode()[:200] + b"\n" + data)
-            os.replace(fp + ".tmp", fp)
+            os.replace(fp + ".tmp" + str(threading.get_ident()), fp)
             _seg_idx[n] = len(data) + len(ct or "") + 1; _seg_size += _seg_idx[n]
             _seg_evict()
         except OSError:
             pass
+
+# ---------- 播放列表缓存 + 后续分片预取 ----------
+# VOD 列表（带 #EXT-X-ENDLIST）整集不变，缓存原文 120 秒，起播/拖动重连不用再走 VPS→源站一趟；直播不缓存。
+# 客户端请求第 N 段时，后台把 N+1、N+2 暖进分片缓存，绕开 hls.js 单分片串行下载。
+PL_C, SEG_NEXT, _pl_lock = {}, {}, threading.Lock()  # PL_C: key->(到期,最终地址,原文)；SEG_NEXT: 分片地址->(到期,[后续地址],头)
+_prefetch_pool = ThreadPoolExecutor(2, thread_name_prefix="prefetch")
+_prefetching = set()
+
+def _pl_key(u, hx):
+    return hashlib.sha1((u + "\0" + (hx or "")).encode()).hexdigest()
+
+def pl_register(base, body, hx):
+    """记住列表里分片的顺序：每个分片 -> 它后面 3 个（预取用）"""
+    segs = [urllib.parse.urljoin(base, ln.strip()) for ln in body.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")]
+    if len(segs) < 2:
+        return segs
+    exp = time.time() + 1800
+    with _pl_lock:
+        if len(SEG_NEXT) > 20000:
+            SEG_NEXT.clear()
+        for i, s in enumerate(segs[:-1]):
+            SEG_NEXT[s] = (exp, segs[i + 1:i + 4], hx or "")
+    return segs
+
+def _prefetch_one(u, hx):
+    try:
+        if seg_get(u):
+            return
+        h = {"User-Agent": UA, "Accept-Encoding": "identity"}
+        if hx:
+            try:
+                h.update({str(k): str(v) for k, v in json.loads(hx).items() if str(k).lower() not in ("host", "range")})
+            except Exception:
+                pass
+        r = site_get(u, safe=True, headers=h, timeout=10)
+        try:
+            if r.status_code != 200:
+                return  # 429/403 等：停预取，不给源站添堵
+            cl = r.headers.get("Content-Length", "")
+            if cl.isdigit() and int(cl) > 20 * 1024 * 1024:
+                return
+            buf = bytearray()
+            for c in r.iter_content(256 * 1024):
+                buf += c
+                if len(buf) > 20 * 1024 * 1024:
+                    return
+            if buf:
+                seg_put(u, r.headers.get("Content-Type", ""), bytes(buf), sync=True)
+        finally:
+            r.close()
+    except Exception:
+        pass
+    finally:
+        with _pl_lock:
+            _prefetching.discard(u)
+
+def prefetch_next(u, n=2):
+    if not SEG_MAX:
+        return
+    with _pl_lock:
+        ent = SEG_NEXT.get(u)
+        if not ent or ent[0] < time.time():
+            return
+        todo = []
+        for s in ent[1][:n]:
+            if s not in _prefetching:
+                _prefetching.add(s); todo.append(s)
+        hx = ent[2]
+    for s in todo:
+        try:
+            _prefetch_pool.submit(_prefetch_one, s, hx)
+        except Exception:
+            with _pl_lock:
+                _prefetching.discard(s)
+
+def prefetch_first(segs, hx, n=3):
+    """下一集预热：把前几个分片暖进缓存"""
+    if not SEG_MAX:
+        return
+    todo = []
+    with _pl_lock:
+        for s in segs[:n]:
+            if s not in _prefetching:
+                _prefetching.add(s); todo.append(s)
+    for s in todo:
+        try:
+            _prefetch_pool.submit(_prefetch_one, s, hx or "")
+        except Exception:
+            with _pl_lock:
+                _prefetching.discard(s)
+
+@app.route("/api/warm", methods=["POST"])
+def api_warm():
+    """下一集预热：提前拉播放列表并把前几个分片暖进缓存，切集不用冷启动"""
+    j = request.get_json(silent=True) or {}
+    u, hx = str(j.get("u") or ""), str(j.get("h") or "")
+    if not re.match(r"https?://", u):
+        return jsonify({"ok": False}), 400
+    def work():
+        try:
+            h = {"User-Agent": UA}
+            if hx:
+                try:
+                    h.update({str(k): str(v) for k, v in json.loads(hx).items() if str(k).lower() not in ("host", "range")})
+                except Exception:
+                    pass
+            if re.search(r"\.(mp4|mkv|webm|flv|mov|m4v)(\?|#|$)", u, re.I):
+                h["Range"] = "bytes=0-2097151"; h["Accept-Encoding"] = "identity"
+                r = site_get(u, safe=True, headers=h, timeout=10)
+                try:
+                    if r.status_code in (200, 206):
+                        buf = bytearray()
+                        for c in r.iter_content(256 * 1024):
+                            buf += c
+                            if len(buf) >= 2 * 1024 * 1024:
+                                break
+                        total = ""
+                        m = re.match(r"bytes \d+-\d+/(\d+)", r.headers.get("Content-Range", ""))
+                        if m:
+                            total = m.group(1)
+                        elif r.headers.get("Content-Length", "").isdigit():
+                            total = r.headers["Content-Length"]
+                        if buf:
+                            seg_put(u + "#h", (r.headers.get("Content-Type", "") or "video/mp4") + "|" + total,
+                                    bytes(buf[:2 * 1024 * 1024]), sync=True)
+                finally:
+                    r.close()
+                return
+            r = site_get(u, safe=True, headers=h, timeout=10)
+            try:
+                body = r.content[:5 * 1024 * 1024].decode("utf-8", "ignore")
+                base = r.url
+            finally:
+                r.close()
+            if not body.lstrip("\ufeff \r\n\t").startswith("#EXTM3U"):
+                return
+            if "#EXT-X-ENDLIST" in body:
+                with _pl_lock:
+                    PL_C[_pl_key(u, hx)] = (time.time() + 120, base, body)
+            prefetch_first(pl_register(base, body, hx), hx, 3)
+        except Exception:
+            pass
+    threading.Thread(target=work, daemon=True).start()
+    return jsonify({"ok": True})
 
 @app.route("/px", methods=["GET", "OPTIONS"])
 def px():
@@ -3202,15 +3412,61 @@ def px():
         h["Range"] = request.headers["Range"]
     if enc and fm:
         h["Accept-Encoding"] = "identity"  # 按字节偏移加密，不能被 gzip 打乱
-    if not fm and "Range" not in h:
+    elif re.search(r"\.(ts|m4s|mp4|mkv|webm|flv|mov|m4v|aac|mp3)(\?|#|$)", u, re.I):
+        h["Accept-Encoding"] = "identity"  # 视频分片不要 gzip：省源站解压 CPU 和长度修正
+    rg = re.match(r"bytes=(\d+)-(\d*)$", h.get("Range", ""))
+    if fm or rg:  # mp4 片头缓存：起播/回开头先给缓存的头 2MB，不用等源站
+        hit = seg_get(u + "#h") if (not rg or rg.group(1) == "0") else None
+        if hit:
+            ct0, data = hit
+            ct, _, total = ct0.partition("|")
+            want_end = int(rg.group(2)) if rg and rg.group(2) else None
+            end = min(want_end if want_end is not None else len(data) - 1, len(data) - 1)
+            if total.isdigit() and int(total) <= len(data):
+                end = min(end, int(total) - 1)
+            if end >= 0 and (want_end is not None or total.isdigit()):
+                chunk = data[:end + 1]
+                hd = {"Accept-Ranges": "bytes", "Content-Length": str(len(chunk))}
+                if total.isdigit():
+                    hd["Content-Range"] = f"bytes 0-{end}/{total}"
+                if enc:
+                    n = secrets.token_bytes(8)
+                    hd.update({"Cache-Control": "private, no-store, no-transform",
+                               "X-N": base64.b64encode(n).decode(), "X-K": enc_kid(enc_key()),
+                               "X-T": ct if ct.lower().startswith(("video/", "audio/")) else "video/mp4"})
+                    return Response(enc_cipher(n).update(chunk), status=206 if total.isdigit() else 200,
+                                    mimetype="application/octet-stream", headers=hd)
+                hd["Access-Control-Allow-Origin"] = "*"
+                return Response(chunk, status=206 if total.isdigit() else 200,
+                                mimetype=ct or "video/mp4", headers=hd)
+    if not fm:
         hit = seg_get(u)
         if hit:
             ct, data = hit
+            prefetch_next(u)  # 命中也顺手暖后面两段
+            if rg:  # 缓存整段按 Range 切片应答，拖动不用回源站
+                a = int(rg.group(1)); b = int(rg.group(2)) if rg.group(2) else len(data) - 1
+                if a >= len(data):
+                    return Response("", status=416, headers={"Content-Range": f"bytes */{len(data)}",
+                                                              "Access-Control-Allow-Origin": "*"})
+                b = min(b, len(data) - 1); chunk = data[a:b + 1]
+                if enc:
+                    n = secrets.token_bytes(8)
+                    return Response(n + enc_cipher(n).update(chunk), status=206, mimetype="application/octet-stream",
+                                    headers={"Cache-Control": "private, no-store, no-transform",
+                                             "Content-Range": f"bytes {a}-{b}/{len(data)}",
+                                             "Content-Length": str(len(chunk) + 8), "Accept-Ranges": "bytes"})
+                return Response(chunk, status=206, mimetype=ct or "video/mp2t",
+                                headers={"Access-Control-Allow-Origin": "*", "Content-Range": f"bytes {a}-{b}/{len(data)}",
+                                         "Content-Length": str(len(chunk)), "Accept-Ranges": "bytes",
+                                         "Cache-Control": "private, max-age=600"})
             if enc:
                 n = secrets.token_bytes(8)
                 return Response(n + enc_cipher(n).update(data), mimetype="application/octet-stream",
                                 headers={"Cache-Control": "private, no-store, no-transform"})
-            return Response(data, mimetype=ct or "video/mp2t", headers={"Access-Control-Allow-Origin": "*"})
+            return Response(data, mimetype=ct or "video/mp2t",
+                            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "private, max-age=600",
+                                     "Accept-Ranges": "bytes"})
     ip = client_ip()
     if not px_acquire(ip):
         return "代理并发太多，稍后再试", 429
@@ -3225,27 +3481,141 @@ def px():
         rel()
         raise
 
+_seg_buf = [0]  # 正在内存里攒缓存的总字节，封顶 128MB，小内存 VPS 不被并发分片撑爆
 def seg_saver(u, r, ct, h):
     # 边转发边攒，整段下完（sv(None)）才存；带 Range、非 200、超 20MB 的不存
-    ok = [bool(SEG_MAX) and r.status_code == 200 and "Range" not in h]
+    cl = r.headers.get("Content-Length", "")
+    ok = [bool(SEG_MAX) and r.status_code == 200 and "Range" not in h
+          and not (cl.isdigit() and int(cl) > 20 * 1024 * 1024)]
+    buf = bytearray()
+    def sv(c):
+        if c is None:
+            if ok[0]:
+                if not (cl and not r.headers.get("Content-Encoding") and cl.isdigit() and int(cl) != len(buf)):
+                    seg_put(u, ct, bytes(buf))
+                ok[0] = False
+            with _seg_lock:
+                _seg_buf[0] = max(0, _seg_buf[0] - len(buf))
+            buf.clear()
+            return
+        if not ok[0]:
+            return
+        with _seg_lock:
+            if _seg_buf[0] + len(c) > 128 * 1024 * 1024:
+                ok[0] = False
+                _seg_buf[0] = max(0, _seg_buf[0] - len(buf)); buf.clear()
+                return
+            _seg_buf[0] += len(c)
+        buf.extend(c)
+        if len(buf) > 20 * 1024 * 1024:
+            ok[0] = False
+            with _seg_lock:
+                _seg_buf[0] = max(0, _seg_buf[0] - len(buf))
+            buf.clear()
+    return sv
+
+def head_saver(u, r, ct, h):
+    # mp4 等整文件：边转发边攒头 2MB 存片头缓存，下次起播/回开头直接给
+    m = re.match(r"bytes (\d+)-", r.headers.get("Content-Range", "")) if r.status_code == 206 else None
+    start = int(m.group(1)) if m else 0
+    ok = [bool(SEG_MAX) and r.status_code in (200, 206) and start == 0]
     buf = bytearray()
     def sv(c):
         if not ok[0]:
             return
         if c is None:
-            cl = r.headers.get("Content-Length")
-            if cl and not r.headers.get("Content-Encoding") and cl.isdigit() and int(cl) != len(buf):
-                return
-            seg_put(u, ct, bytes(buf)); ok[0] = False
+            if buf:
+                total = ""
+                mm = re.match(r"bytes \d+-\d+/(\d+)", r.headers.get("Content-Range", ""))
+                if mm:
+                    total = mm.group(1)
+                elif r.headers.get("Content-Length", "").isdigit() and r.status_code == 200:
+                    total = r.headers["Content-Length"]
+                seg_put(u + "#h", (ct or "video/mp4") + "|" + total, bytes(buf))
+            ok[0] = False
             return
-        buf.extend(c)
-        if len(buf) > 20 * 1024 * 1024:
-            ok[0] = False; buf.clear()
+        if len(buf) < 2 * 1024 * 1024:
+            buf.extend(c[:2 * 1024 * 1024 - len(buf)])
     return sv
 
+def _m3u_response(body, base, hx, enc):
+    pl_register(base, body, hx)
+    def fix(m):
+        full = urllib.parse.urljoin(base, m)
+        if enc:  # #u= 只给浏览器去广告认路径用，# 后面不会发给服务器/CF
+            return "/px?x=" + enc_tok(full, hx) + "#u=" + quote(full, safe="")
+        return "/px?u=" + quote(full, safe="") + ("&h=" + quote(hx, safe="") if hx else "")
+    lines = []
+    for ln in body.splitlines():
+        s = ln.strip()
+        if s and not s.startswith("#"):
+            lines.append(fix(s))
+        else:
+            lines.append(re.sub(r'URI="([^"]+)"', lambda m: 'URI="' + fix(m.group(1)) + '"', ln))
+    out = "\n".join(lines)
+    if enc:
+        return Response(base64.b64encode(enc_bytes(out.encode("utf-8"))), mimetype="application/octet-stream",
+                        headers={"Cache-Control": "private, no-store, no-transform"})
+    return Response(out, mimetype="application/vnd.apple.mpegurl", headers={"Access-Control-Allow-Origin": "*"})
+
+def _stream_chunks(r, it, first, u, h):
+    """流式转发；中途断流用 Range 续传拼接（最多 2 次），不用整段重下。"""
+    m = re.match(r"bytes (\d+)-(\d+)/(\d+)", r.headers.get("Content-Range", "")) if r.status_code == 206 else None
+    start0 = int(m.group(1)) if m else 0
+    total = int(m.group(3)) if m else (int(r.headers["Content-Length"]) if r.headers.get("Content-Length", "").isdigit()
+                                       and not r.headers.get("Content-Encoding") else None)
+    sent, cur_r, cur_it, pending, tries = 0, r, it, first, 0
+    while True:
+        try:
+            if pending:
+                sent += len(pending); yield pending; pending = b""
+            for c in cur_it:
+                sent += len(c); yield c
+            if cur_r is not r:
+                cur_r.close()
+            return
+        except GeneratorExit:
+            if cur_r is not r:
+                cur_r.close()
+            raise
+        except Exception:
+            if tries >= 2 or (total is not None and start0 + sent >= total):
+                if cur_r is not r:
+                    cur_r.close()
+                raise
+            tries += 1
+            try:
+                cur_r.close()
+            except Exception:
+                pass
+            hh = dict(h); hh["Range"] = f"bytes={start0 + sent}-"; hh["Accept-Encoding"] = "identity"
+            nr = site_get(u, safe=True, headers=hh, timeout=12)
+            if nr.status_code == 416:
+                nr.close(); return
+            if nr.status_code >= 400:
+                nr.close(); raise ConnectionError(f"resume upstream {nr.status_code}")
+            cur_r, cur_it = nr, nr.iter_content(64 * 1024)
+            if nr.status_code == 200 and start0 + sent > 0:
+                skip = start0 + sent  # 源站不支持 Range 回了整文件：跳过已发的部分再拼
+                def _skip(it2=cur_it, n=skip):
+                    for c in it2:
+                        if n >= len(c):
+                            n -= len(c); continue
+                        yield c[n:]
+                        yield from it2
+                        return
+                cur_it = _skip()
+
 def px_inner(u, h, hx, rel, enc=False, fm=False):
+    t_start = time.time()
+    if not fm and "Range" not in h:  # VOD 播放列表缓存命中：不用再找源站
+        with _pl_lock:
+            hit = PL_C.get(_pl_key(u, hx))
+        if hit and hit[0] > time.time():
+            rel()
+            return _m3u_response(hit[2], hit[1], hx, enc)
     try:
-        r = site_get(u, safe=True, headers=h, timeout=15)
+        r = site_get(u, safe=True, headers=h, timeout=12)
     except ValueError as e:
         rel()
         return str(e), 403
@@ -3253,6 +3623,8 @@ def px_inner(u, h, hx, rel, enc=False, fm=False):
         rel()
         print(f"[px] err {urllib.parse.urlsplit(u).hostname} {e!r}"[:300], flush=True)
         return f"proxy err {e}", 502
+    if time.time() - t_start > 3:  # 慢请求日志：慢在源站首字节还是线路，看这里
+        print(f"[px] slow {urllib.parse.urlsplit(u).hostname} {r.status_code} {int((time.time() - t_start) * 1000)}ms", flush=True)
     ct = r.headers.get("Content-Type", "")
     if r.status_code >= 400:
         r.close(); rel()
@@ -3279,24 +3651,13 @@ def px_inner(u, h, hx, rel, enc=False, fm=False):
         body = bytes(buf).decode("utf-8", "ignore")
         if not body.lstrip("\ufeff \r\n\t").startswith("#EXTM3U"):
             return Response(body[:500], status=502)
-        base = r.url
-        def fix(m):
-            full = urllib.parse.urljoin(base, m)
-            if enc:  # #u= 只给浏览器去广告认路径用，# 后面不会发给服务器/CF
-                return "/px?x=" + enc_tok(full, hx) + "#u=" + quote(full, safe="")
-            return "/px?u=" + quote(full, safe="") + ("&h=" + quote(hx, safe="") if hx else "")
-        lines = []
-        for ln in body.splitlines():
-            s = ln.strip()
-            if s and not s.startswith("#"):
-                lines.append(fix(s))
-            else:
-                lines.append(re.sub(r'URI="([^"]+)"', lambda m: 'URI="' + fix(m.group(1)) + '"', ln))
-        out = "\n".join(lines)
-        if enc:
-            return Response(base64.b64encode(enc_bytes(out.encode("utf-8"))), mimetype="application/octet-stream",
-                            headers={"Cache-Control": "private, no-store, no-transform"})
-        return Response(out, mimetype="application/vnd.apple.mpegurl", headers={"Access-Control-Allow-Origin": "*"})
+        if "#EXT-X-ENDLIST" in body:  # VOD 才缓存，直播列表每次都要新的
+            with _pl_lock:
+                if len(PL_C) > 500:
+                    PL_C.clear()
+                PL_C[_pl_key(u, hx)] = (time.time() + 120, r.url, body)
+        return _m3u_response(body, r.url, hx, enc)
+    prefetch_next(u)  # 客户端在要这一段，后台暖后面两段
     hd = {"Access-Control-Allow-Origin": "*"}
     gz = bool(r.headers.get("Content-Encoding"))  # requests 会自动解压，原长度就不对了
     for k in ("Content-Length", "Content-Range", "Accept-Ranges"):
@@ -3313,19 +3674,21 @@ def px_inner(u, h, hx, rel, enc=False, fm=False):
         hd = {k: v for k, v in hd.items() if k != "Access-Control-Allow-Origin"}
         hd.update({"Cache-Control": "private, no-store, no-transform", "X-N": base64.b64encode(n).decode(), "X-K": enc_kid(enc_key()),
                    "X-T": ct if ct.lower().startswith(("video/", "audio/")) else "video/mp4"})
+        hsv = head_saver(u, r, ct, h)
         def fgen():
             try:
-                if first:
-                    yield ci.update(first)
-                for c in it:
-                    yield ci.update(c)
+                for c in _stream_chunks(r, it, first, u, h):
+                    hsv(c); yield ci.update(c)
+                hsv(None)
             finally:
                 r.close(); rel()
         resp = Response(fgen(), status=r.status_code, mimetype="application/octet-stream", headers=hd)
         resp.call_on_close(rel)
         return resp
     if enc:  # 分片加密：前 8 字节 nonce，后面 AES-CTR 密文（边下边加密，不占内存）
-        hd = {"Cache-Control": "private, no-store, no-transform"}
+        hd = {"Cache-Control": "private, no-store, no-transform", "Accept-Ranges": "bytes"}
+        if r.headers.get("Content-Range"):
+            hd["Content-Range"] = r.headers["Content-Range"]  # Range 请求必须原样带回，否则拖动反复加载
         if r.headers.get("Content-Length") and not gz:
             hd["Content-Length"] = str(int(r.headers["Content-Length"]) + 8)
         n = secrets.token_bytes(8); ci = enc_cipher(n)
@@ -3333,24 +3696,26 @@ def px_inner(u, h, hx, rel, enc=False, fm=False):
         def egen():
             try:
                 yield n
-                if first:
-                    sv(first); yield ci.update(first)
-                for c in it:
+                for c in _stream_chunks(r, it, first, u, h):
                     sv(c); yield ci.update(c)
                 sv(None)
             finally:
                 r.close(); rel()
-        resp = Response(egen(), status=200, mimetype="application/octet-stream", headers=hd)
+        resp = Response(egen(), status=r.status_code, mimetype="application/octet-stream", headers=hd)
         resp.call_on_close(rel)
         return resp
     sv = seg_saver(u, r, ct, h)
+    hsv = head_saver(u, r, ct, h) if re.search(r"\.(mp4|mkv|webm|flv|mov|m4v)(\?|#|$)", u, re.I) else None
     def gen():
         try:
-            if first:
-                sv(first); yield first
-            for c in it:
-                sv(c); yield c
+            for c in _stream_chunks(r, it, first, u, h):
+                sv(c)
+                if hsv:
+                    hsv(c)
+                yield c
             sv(None)
+            if hsv:
+                hsv(None)
         finally:
             r.close(); rel()
     resp = Response(gen(), status=r.status_code, mimetype=ct or "video/mp2t", headers=hd)
