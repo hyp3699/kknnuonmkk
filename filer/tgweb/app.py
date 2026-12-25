@@ -26,7 +26,10 @@ from telethon.tl.functions.contacts import SearchRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, DeleteHistoryRequest
 from telethon.tl.types import Channel, Chat, User, DocumentAttributeFilename, DocumentAttributeVideo, PeerChannel, InputMessagesFilterVideo
 
-API_ID = int(os.environ.get("TG_API_ID", "0") or 0)
+try:
+    API_ID = int(os.environ.get("TG_API_ID", "0") or 0)
+except ValueError:
+    API_ID = 0  # .env 里填错成非数字时别让整个 app 起不来，按"未配置"处理
 API_HASH = os.environ.get("TG_API_HASH", "")
 SESSION_PATH = os.environ.get("TG_SESSION", "data/tg.session")
 WEB_PASSWORD = os.environ.get("WEB_PASSWORD", "")
@@ -216,6 +219,14 @@ async def _security_headers(request, call_next):
             request.scope["raw_path"] = rest.encode()
         else:
             return Response(status_code=404, content="Not Found")
+    # 请求体封顶：接口都是小 JSON（发消息最长也就几千字），超大的直接拒，
+    # 免得有人拿超大 body 把内存吃满。只看 Content-Length，正常浏览器都会带。
+    if request.method in ("POST", "PUT", "PATCH"):
+        try:
+            if int(request.headers.get("content-length") or 0) > 64 * 1024:
+                return Response(status_code=413, content="请求体太大")
+        except ValueError:
+            pass
     resp = await call_next(request)
     # 不加 CSP default-src：页面用了内联 script，严格 CSP 会直接打断；只加不会打断的防 framing / 嗅探头
     resp.headers["X-Frame-Options"] = "DENY"
@@ -265,11 +276,25 @@ _client: TelegramClient | None = None
 # 手机号和验证码哈希只在内存里留着，第一步到第二步之间要用，验证完就删，
 # 从来不写磁盘、不写日志、不进 session 文件。二次验证密码连这里都不进，
 # 只在验证那一下传给 sign_in，用完就清。
-_login_state: dict = {}  # 单用户：{"phone": ..., "phone_code_hash": ...}，或 {"need_password": True}
+# 按网页会话 token 分开存：两个浏览器同时登录不会互相覆盖手机号/need_password 标记。
+_login_state: dict = {}  # web_token -> {"phone":..., "phone_code_hash":...} 或 {"need_password": True}
+# Telegram 登录三步共用一把锁串行执行：限流是"先查后记"，不串行的话并发几十个请求
+# 能全部在记录失败之前通过检查，限流等于没有。单用户自用，串行没代价。
+_tg_login_lock = asyncio.Lock()
+# 发验证码单独计数（成功也算）：不计数的话拿到网页密码的人能对任意手机号反复发码，
+# 短信轰炸/把账号发到被风控。10 分钟最多发 5 次，和失败限流分开记。
+_tg_send_attempts: dict = {}  # ip -> [发码时间戳]
 
 
-def _clear_login_state():
-    _login_state.clear()
+def _login_key(request):
+    return request.cookies.get("web_token") or ("ip:" + _client_ip(request))
+
+
+def _clear_login_state(request=None):
+    if request is None:
+        _login_state.clear()
+    else:
+        _login_state.pop(_login_key(request), None)
 
 
 def check_web_auth(request: Request):
@@ -291,7 +316,10 @@ async def get_client() -> TelegramClient:
         raise HTTPException(status_code=500, detail="服务器未配置凭证")
     async with _client_lock:
         if _client is None:
-            _client = TelegramClient(SESSION_PATH, API_ID, API_HASH)
+            # flood_sleep_threshold 调低到 5：默认 60 秒内的 FloodWait 会在请求里直接 sleep，
+            # 一次就能把搜索/列表/解析堵一分钟；调低后超过 5 秒的立刻抛 FloodWaitError，
+            # 由各接口翻译成 429 告诉用户等多久，播放路径自己有原地重试逻辑不受影响。
+            _client = TelegramClient(SESSION_PATH, API_ID, API_HASH, flood_sleep_threshold=5)
         if not _client.is_connected():
             await _client.connect()
         _chmod_session()
@@ -314,10 +342,14 @@ def _tg_error(e):
     msg = str(e)
     up = msg.upper()
     if "FLOOD" in name.upper() or "FLOOD" in up:
-        import re as _re
-        m = _re.search(r"(\d+)", msg)
-        sec = m.group(1) if m else "?"
+        sec = getattr(e, "seconds", None)
+        if sec is None:
+            import re as _re
+            m = _re.search(r"(\d+)", msg)
+            sec = m.group(1) if m else "?"
         return 429, f"请求太频繁，请 {sec} 秒后再试"
+    if "INVITEREQUESTSENT" in name.upper() or "INVITE_REQUEST" in up:
+        return 400, "这个频道/群组需要管理员审批，加入申请已提交，等通过后再来"
     if "PHONE_CODE_INVALID" in up or "CODE_INVALID" in up:
         return 400, "验证码不对，请重新输入"
     if "PHONE_CODE_EXPIRED" in up or "CODE_EXPIRED" in up:
@@ -333,6 +365,12 @@ def _tg_error(e):
     if "USER_ALREADY_PARTICIPANT" in up or "ALREADY_PARTICIPANT" in up:
         return 400, "已经在群组里了"
     return 400, f"请求失败：{msg[:200]}" if msg else "请求失败"
+
+
+@app.exception_handler(FloodWaitError)
+async def _flood_wait_handler(request, exc):
+    code, detail = _tg_error(exc)
+    return JSONResponse(status_code=code, content={"detail": detail})
 
 
 async def require_login() -> TelegramClient:
@@ -396,8 +434,16 @@ async def web_login(request: Request, body: WebLoginIn):
     _web_sessions[token] = now + WEB_SESSION_DAYS * 24 * 3600
     resp = JSONResponse({"ok": True})
     secure = request.headers.get("x-forwarded-proto", "") == "https" or request.url.scheme == "https"
-    resp.set_cookie("web_token", token, httponly=True, samesite="lax", path="/", secure=secure, max_age=WEB_SESSION_DAYS * 24 * 3600)
+    resp.set_cookie("web_token", token, httponly=True, samesite="lax", path=_cookie_path(), secure=secure, max_age=WEB_SESSION_DAYS * 24 * 3600)
     return resp
+
+
+def _cookie_path():
+    # 设了 WEB_PATH（独立部署带秘密路径）时 cookie 只发给这个路径下，
+    # 同域名其它应用的请求就不会带上 tgweb 的会话 token。
+    # 没设时可能是经哈哈 /tg/ 反代进来的，服务端看不到外部前缀，
+    # 只能用 "/"，否则浏览器不回传 cookie、登录直接坏掉。
+    return "/" + WEB_PATH if WEB_PATH else "/"
 
 
 # ---------- Telegram 登录 ----------
@@ -430,88 +476,97 @@ async def status(request: Request):
                   "username": u.username}
         return {"configured": True, "logged_in": logged_in, "me": me, "enc": enc}
     except Exception as e:
-        return {"configured": True, "logged_in": False, "error": str(e), "enc": enc}
+        return {"configured": True, "logged_in": False, "error": "连接 Telegram 失败，请稍后再试", "enc": enc}
 
 
 @app.post("/api/login")
 async def login_phone(request: Request, body: PhoneIn):
     check_web_auth(request)
     ip = _client_ip(request)
-    if _tg_rate_limited(ip):
-        raise HTTPException(status_code=429, detail="Telegram 登录尝试太多次，请 10 分钟后再试")
-    client = await get_client()
-    phone = body.phone.strip()
-    body.phone = ""
-    try:
-        sent = await client.send_code_request(phone)
-    except Exception as e:
-        _tg_record_failure(ip)
-        code, detail = _tg_error(e)
-        raise HTTPException(status_code=code, detail=detail)
-    _login_state.clear()
-    _login_state["phone"] = phone
-    _login_state["phone_code_hash"] = sent.phone_code_hash
-    return {"ok": True, "need_code": True}
+    async with _tg_login_lock:  # 串行：查限流和记账之间不能被并发请求插队绕过
+        if _tg_rate_limited(ip):
+            raise HTTPException(status_code=429, detail="Telegram 登录尝试太多次，请 10 分钟后再试")
+        now = time.time()
+        sends = [ts for ts in _tg_send_attempts.get(ip, []) if now - ts < 600]
+        if len(sends) >= 5:
+            raise HTTPException(status_code=429, detail="验证码发太多次了，请 10 分钟后再试")
+        sends.append(now)  # 先占名额再发：成功失败都算一次，并发也绕不过
+        _tg_send_attempts[ip] = sends
+        if len(_tg_send_attempts) > 1000:
+            for k in list(_tg_send_attempts.keys())[:500]:
+                _tg_send_attempts.pop(k, None)
+        client = await get_client()
+        phone = body.phone.strip()
+        body.phone = ""
+        try:
+            sent = await client.send_code_request(phone)
+        except Exception as e:
+            _tg_record_failure(ip)
+            code, detail = _tg_error(e)
+            raise HTTPException(status_code=code, detail=detail)
+        _login_state[_login_key(request)] = {"phone": phone, "phone_code_hash": sent.phone_code_hash}
+        return {"ok": True, "need_code": True}
 
 
 @app.post("/api/code")
 async def login_code(request: Request, body: CodeIn):
     check_web_auth(request)
     ip = _client_ip(request)
-    if _tg_rate_limited(ip):
-        raise HTTPException(status_code=429, detail="Telegram 登录尝试太多次，请 10 分钟后再试")
-    client = await get_client()
-    phone = _login_state.get("phone")
-    if not phone:
-        raise HTTPException(status_code=400, detail="请先填手机号获取验证码")
-    code = body.code.strip()
-    body.code = ""
-    try:
-        await client.sign_in(phone, code,
-                             phone_code_hash=_login_state.get("phone_code_hash"))
-    except SessionPasswordNeededError:
-        # 验证码已通过，手机号和哈希不再需要，二次验证那步不用它们，直接删，
-        # 但要留一个 need_password 标记：/api/password 只认这个标记，不认直接调用。
-        _login_state.clear()
-        _login_state["need_password"] = True
-        return {"ok": False, "need_password": True}
-    except Exception as e:
-        # 验证码不对时不删，留着让用户直接重填验证码重试，不用重新发；
-        # 成功、需要二次验证、退出、重启、下一次填新手机号时都会清掉
-        _tg_record_failure(ip)
-        code, detail = _tg_error(e)
-        raise HTTPException(status_code=code, detail=detail)
-    # 验证码已通过，手机号和哈希用完就删
-    _clear_login_state()
-    _tg_clear(ip)
-    return {"ok": True, "logged_in": True}
+    async with _tg_login_lock:
+        if _tg_rate_limited(ip):
+            raise HTTPException(status_code=429, detail="Telegram 登录尝试太多次，请 10 分钟后再试")
+        client = await get_client()
+        st = _login_state.get(_login_key(request)) or {}
+        phone = st.get("phone")
+        if not phone:
+            raise HTTPException(status_code=400, detail="请先填手机号获取验证码")
+        code = body.code.strip()
+        body.code = ""
+        try:
+            await client.sign_in(phone, code, phone_code_hash=st.get("phone_code_hash"))
+        except SessionPasswordNeededError:
+            # 验证码已通过，手机号和哈希不再需要，二次验证那步不用它们，直接删，
+            # 但要留一个 need_password 标记：/api/password 只认这个标记，不认直接调用。
+            _login_state[_login_key(request)] = {"need_password": True}
+            return {"ok": False, "need_password": True}
+        except Exception as e:
+            # 验证码不对时不删，留着让用户直接重填验证码重试，不用重新发；
+            # 成功、需要二次验证、退出、重启、下一次填新手机号时都会清掉
+            _tg_record_failure(ip)
+            code, detail = _tg_error(e)
+            raise HTTPException(status_code=code, detail=detail)
+        # 验证码已通过，手机号和哈希用完就删
+        _clear_login_state(request)
+        _tg_clear(ip)
+        return {"ok": True, "logged_in": True}
 
 
 @app.post("/api/password")
 async def login_password(request: Request, body: PasswordIn):
     check_web_auth(request)
     ip = _client_ip(request)
-    if _tg_rate_limited(ip):
-        raise HTTPException(status_code=429, detail="Telegram 登录尝试太多次，请 10 分钟后再试")
-    # 以前这里不校验状态：没走过验证码那一步也能直接调它试二次密码。
-    # 现在只认 /api/code 走到二次验证时留下的标记，密码错了标记还在，
-    # 可以直接重输密码重试，不用重新收验证码；成功后标记清掉。
-    if not _login_state.get("need_password"):
-        raise HTTPException(status_code=400, detail="请先填手机号和验证码，走到二次验证这一步再输密码")
-    client = await get_client()
-    pw = body.password
-    body.password = ""
-    try:
-        await client.sign_in(password=pw)
-    except Exception as e:
-        _tg_record_failure(ip)
-        code, detail = _tg_error(e)
-        raise HTTPException(status_code=code, detail=detail)
-    finally:
-        pw = ""
-    _clear_login_state()
-    _tg_clear(ip)
-    return {"ok": True, "logged_in": True}
+    async with _tg_login_lock:
+        if _tg_rate_limited(ip):
+            raise HTTPException(status_code=429, detail="Telegram 登录尝试太多次，请 10 分钟后再试")
+        # 以前这里不校验状态：没走过验证码那一步也能直接调它试二次密码。
+        # 现在只认 /api/code 走到二次验证时留下的标记（按网页会话分开存），密码错了标记还在，
+        # 可以直接重输密码重试，不用重新收验证码；成功后标记清掉。
+        if not (_login_state.get(_login_key(request)) or {}).get("need_password"):
+            raise HTTPException(status_code=400, detail="请先填手机号和验证码，走到二次验证这一步再输密码")
+        client = await get_client()
+        pw = body.password
+        body.password = ""
+        try:
+            await client.sign_in(password=pw)
+        except Exception as e:
+            _tg_record_failure(ip)
+            code, detail = _tg_error(e)
+            raise HTTPException(status_code=code, detail=detail)
+        finally:
+            pw = ""
+        _clear_login_state(request)
+        _tg_clear(ip)
+        return {"ok": True, "logged_in": True}
 
 
 @app.post("/api/web-logout")
@@ -521,7 +576,10 @@ async def web_logout(request: Request):
     if token:
         _web_sessions.pop(token, None)
     resp = JSONResponse({"ok": True})
-    resp.set_cookie("web_token", "", max_age=0, path="/", httponly=True, samesite="lax")
+    resp.set_cookie("web_token", "", max_age=0, path=_cookie_path(), httponly=True, samesite="lax")
+    if _cookie_path() != "/":
+        # 旧版 cookie 是 path=/ 的，一并清掉，免得残留一个还能用的 token
+        resp.set_cookie("web_token", "", max_age=0, path="/", httponly=True, samesite="lax")
     return resp
 
 
@@ -563,6 +621,9 @@ async def logout(request: Request, body: LogoutIn):
         code, detail = _tg_error(e)
         raise HTTPException(status_code=code, detail="退出失败：" + str(detail))
     _clear_login_state()
+    # 退出后把上一个账号的全部缓存清掉：不清的话换账号登录，消息/实体/分块缓存
+    # 还命中旧账号的，等于新账号能看到旧账号私密频道内容。收藏是用户自己存的链接，不清。
+    _clear_all_caches()
     return {"ok": True}
 
 
@@ -583,15 +644,31 @@ _entity_cache_by_username_time: dict = {}
 _recently_joined_time: dict = {}
 
 
+def _entity_key(entity):
+    # Telegram 里用户 123、频道 123、基本群 123 是三个不同实体，缓存 key 必须带类型，
+    # 只按裸 id 存会互相覆盖，发消息/退出/清空就可能打错对象。
+    if isinstance(entity, Channel):
+        return ("c", entity.id)
+    if isinstance(entity, Chat):
+        return ("g", entity.id)
+    return ("u", getattr(entity, "id", None))
+
+
 def _cached_entity(eid):
-    ent = _entity_cache.get(eid)
-    if ent is None:
-        return None
-    if time.time() - _entity_cache_time.get(eid, 0) > _ENTITY_TTL:
-        _entity_cache.pop(eid, None)
-        _entity_cache_time.pop(eid, None)
-        return None
-    return ent
+    # 调用方只知道数字 id、不知道类型：三种命名空间都查。
+    # 同号实体同时在缓存里时优先频道（本服务主要操作频道/群组），
+    # 存储是分开的，不会再被后存的同号用户覆盖掉。
+    for kind in ("c", "g", "u"):
+        key = (kind, eid)
+        ent = _entity_cache.get(key)
+        if ent is None:
+            continue
+        if time.time() - _entity_cache_time.get(key, 0) > _ENTITY_TTL:
+            _entity_cache.pop(key, None)
+            _entity_cache_time.pop(key, None)
+            continue
+        return ent
+    return None
 
 
 def _cached_entity_by_username(uname_lower):
@@ -608,42 +685,74 @@ def _cached_entity_by_username(uname_lower):
 # 加入一次可能拉 2～3 遍，又慢又容易 FloodWait。缓存 5 分钟，5 分钟内所有地方共用同一份；
 # 网页上加入/邀请加入成功时立刻失效，下一次拉取就是最新的。经 Telegram App 加入的，
 # 最多晚 5 分钟才出现在列表里，这是缓存的代价。
-_dialogs_cache: dict = {"time": 0.0, "dialogs": []}
+_dialogs_cache: dict = {"time": 0.0, "dialogs": [], "fetched": False, "gen": 0}
 _dialogs_lock = asyncio.Lock()
+_dialogs_task = None  # 正在拉取的任务，后来者等同一份，不重复拉也不持锁堵人
 _DIALOGS_TTL = 300
 
 
 async def _get_dialogs(client, max_age=None):
     # max_age：调用方要的最长缓存秒数（“所有频道”列表用 15 秒：在 Telegram App 里刚和机器人聊过、
     # 刚加的频道，回到网页列表就能看到，不用等 5 分钟）
+    global _dialogs_task
     ttl = _DIALOGS_TTL if max_age is None else min(_DIALOGS_TTL, max_age)
+    if _dialogs_cache["fetched"] and time.time() - _dialogs_cache["time"] < ttl:
+        return _dialogs_cache["dialogs"]
     async with _dialogs_lock:
-        if _dialogs_cache["dialogs"] and time.time() - _dialogs_cache["time"] < ttl:
+        if _dialogs_cache["fetched"] and time.time() - _dialogs_cache["time"] < ttl:
             return _dialogs_cache["dialogs"]
-        dialogs = []
-        async for dialog in client.iter_dialogs(limit=1000):
-            dialogs.append(dialog)
-            _cache_entity(dialog.entity)
+        if _dialogs_task is None or _dialogs_task.done():
+            gen = _dialogs_cache["gen"]
+            _dialogs_task = asyncio.ensure_future(_fetch_dialogs(client, gen))
+        task = _dialogs_task
+    # 拉取在锁外等：FloodWait/慢网络时不堵住其它只要读缓存的请求
+    return await asyncio.shield(task)
+
+
+async def _fetch_dialogs(client, gen):
+    dialogs = []
+    async for dialog in client.iter_dialogs(limit=1000):
+        dialogs.append(dialog)
+        _cache_entity(dialog.entity)
+    # 拉取途中有人失效过缓存（刚加入/退出）：这份是加入前的旧快照，
+    # 不能以新时间戳写回，否则刚加入的频道最多 5 分钟不出现。
+    if _dialogs_cache["gen"] == gen:
         _dialogs_cache["dialogs"] = dialogs
         _dialogs_cache["time"] = time.time()
-        return dialogs
+        _dialogs_cache["fetched"] = True
+    return dialogs
 
 
 def _invalidate_dialogs():
     _dialogs_cache["dialogs"] = []
     _dialogs_cache["time"] = 0.0
+    _dialogs_cache["fetched"] = False
+    _dialogs_cache["gen"] += 1
 
 
 def _mark_recently_joined(entity):
     if entity is None:
         return
-    eid = getattr(entity, "id", None)
-    if eid is None:
+    # 普通私聊不进“全部频道”：给没聊过的人发第一条消息后曾被顶进列表 1 小时，
+    # 和列表“只算频道/群组/机器人”的口径矛盾。机器人可以进。
+    if isinstance(entity, User) and not getattr(entity, "bot", False):
         return
-    _recently_joined[:] = [e for e in _recently_joined if getattr(e, "id", None) != eid]
+    key = _entity_key(entity)
+    if key[1] is None:
+        return
+    _recently_joined[:] = [e for e in _recently_joined if _entity_key(e) != key]
     _recently_joined.insert(0, entity)
-    _recently_joined_time[eid] = time.time()
+    _recently_joined_time[key] = time.time()
     del _recently_joined[50:]
+    alive = {_entity_key(e) for e in _recently_joined}
+    for k in list(_recently_joined_time.keys()):
+        if k not in alive:
+            _recently_joined_time.pop(k, None)
+
+
+def _entity_fingerprint(entity):
+    return (getattr(entity, "left", None), getattr(entity, "username", None),
+            getattr(entity, "title", None), getattr(entity, "first_name", None))
 
 
 def _cache_entity(entity):
@@ -651,17 +760,32 @@ def _cache_entity(entity):
         return
     eid = getattr(entity, "id", None)
     if eid is not None:
-        if len(_entity_cache) >= _ENTITY_MAX and eid not in _entity_cache:
-            oldest = sorted(_entity_cache_time.items(), key=lambda kv: kv[1])[:500]
-            for k, _ in oldest:
-                _entity_cache.pop(k, None)
-                _entity_cache_time.pop(k, None)
-        _entity_cache[eid] = entity
-        _entity_cache_time[eid] = time.time()
+        key = _entity_key(entity)
+        old = _entity_cache.get(key)
+        # 状态（left/用户名/标题）没变就不刷新 TTL：对话列表每 15 秒就把全部实体
+        # 重新缓存一遍，无条件刷新的话实体永不过期，退群/改名后 left 永远是旧的，
+        # 加入按钮判断随之失真。状态变了才更新并重新计时。
+        if old is None or _entity_fingerprint(old) != _entity_fingerprint(entity):
+            if len(_entity_cache) >= _ENTITY_MAX and key not in _entity_cache:
+                oldest = sorted(_entity_cache_time.items(), key=lambda kv: kv[1])[:500]
+                for k, _ in oldest:
+                    _entity_cache.pop(k, None)
+                    _entity_cache_time.pop(k, None)
+            _entity_cache[key] = entity
+            _entity_cache_time[key] = time.time()
     uname = getattr(entity, "username", None)
     if uname:
-        _entity_cache_by_username[uname.lower()] = entity
-        _entity_cache_by_username_time[uname.lower()] = time.time()
+        ukey = uname.lower()
+        old = _entity_cache_by_username.get(ukey)
+        if old is None or _entity_key(old) != _entity_key(entity) or _entity_fingerprint(old) != _entity_fingerprint(entity):
+            if len(_entity_cache_by_username) >= _ENTITY_MAX and ukey not in _entity_cache_by_username:
+                oldest = sorted(_entity_cache_by_username_time.items(), key=lambda kv: kv[1])[:500]
+                for k, _ in oldest:
+                    _entity_cache_by_username.pop(k, None)
+                    _entity_cache_by_username_time.pop(k, None)
+            _entity_cache_by_username[ukey] = entity
+            _entity_cache_by_username_time[ukey] = time.time()
+
 def _chat_info(entity):
     # 机器人是 User 类型，不是 Channel/Chat：原来 type 一律算 chat，搜索里也分不出来。
     # 超级群组在 Telethon 里也是 Channel，但对用户来说它是群组：删的时候文案写“群组”
@@ -697,11 +821,12 @@ async def search(request: Request, q: str):
     if not q:
         return {"results": []}
     results, seen = [], set()
+    flood = None  # 任一步撞 FloodWait 都记下来：没结果时如实报 429，不假装“没搜到”
 
     def add(entity):
-        if entity is None or getattr(entity, "id", None) in seen:
+        if entity is None or _entity_key(entity) in seen:
             return
-        seen.add(entity.id)
+        seen.add(_entity_key(entity))
         _cache_entity(entity)
         results.append(_chat_info(entity))
 
@@ -713,6 +838,8 @@ async def search(request: Request, q: str):
     if not invite:
         try:
             add(await client.get_entity(target))
+        except FloodWaitError as e:
+            flood = e
         except Exception:
             pass
     # 2) Telegram 全局搜索（公开频道/群组/用户）
@@ -724,6 +851,8 @@ async def search(request: Request, q: str):
         for u in res.users:
             if getattr(u, "bot", False):
                 add(u)
+    except FloodWaitError as e:
+        flood = e
     except Exception:
         pass
     # 3) 已加入的对话里按名字过滤（中文名、已加的私密频道主要靠这个）
@@ -732,8 +861,13 @@ async def search(request: Request, q: str):
             title = dialog.title or ""
             if q.lower() in title.lower() or (search_q and search_q.lower() in title.lower()):
                 add(dialog.entity)
+    except FloodWaitError as e:
+        flood = e
     except Exception:
         pass
+    if not results and flood is not None:
+        code, detail = _tg_error(flood)
+        raise HTTPException(status_code=code, detail=detail)
     return {"results": results[:100]}
 
 
@@ -778,7 +912,10 @@ async def join(request: Request, body: JoinIn):
         entity = res.chats[0] if res.chats else None
         _mark_recently_joined(entity)
         _invalidate_dialogs()
-        return {"ok": True, "joined": _chat_info(entity) if entity else None}
+        info = _chat_info(entity) if entity else None
+        if info is not None and isinstance(entity, (Channel, Chat)):
+            info["joined"] = True  # 实体上的 left 还是加入前的旧值，返回时覆盖
+        return {"ok": True, "joined": info}
     # 数字 id：先在已加入对话里找，找不到再当 PeerChannel 解析（失败给 400 明示，不抛 500）
     entity = None
     if re.fullmatch(r"-?\d+", s):
@@ -824,12 +961,18 @@ async def join(request: Request, body: JoinIn):
                 _cache_entity(entity)
             except Exception:
                 raise HTTPException(status_code=400, detail="找不到这个频道，请确认用户名/链接正确")
-    # 已经在对话里就是已经加入/已经在群组里了，直接当成功（之前这里对 Chat 类型直接报错，
-    # 导致已在群组里的结果点加入也失败，用户就看到“频道不能加入”）
+    # 已经在对话里且没退出的就是已经加入，直接当成功（之前这里对 Chat 类型直接报错，
+    # 导致已在群组里的结果点加入也失败，用户就看到“频道不能加入”）。
+    # 注意 left=True 的是预览过的公开频道：也在对话列表里，但根本没加入，
+    # 以前这里直接报成功、没发 JoinChannelRequest，用户以为加了其实没加。
     for dialog in await _get_dialogs(client):
-        if dialog.entity.id == entity.id:
+        if dialog.entity.id == entity.id and type(dialog.entity) is type(entity) \
+                and not getattr(dialog.entity, "left", False):
             _mark_recently_joined(entity)
-            return {"ok": True, "joined": _chat_info(entity)}
+            info = _chat_info(entity)
+            if isinstance(entity, (Channel, Chat)):
+                info["joined"] = True
+            return {"ok": True, "joined": info}
     # 机器人：“加入”就是像 Telegram App 里点“开始”一样发 /start，之后它就在对话列表里了
     if isinstance(entity, User) and getattr(entity, "bot", False):
         try:
@@ -849,12 +992,19 @@ async def join(request: Request, body: JoinIn):
     except Exception as e:
         msg = str(e)
         if "ALREADY" in msg.upper() or "PARTICIPANT" in msg.upper():
-            pass  # 已经加入了，当成功处理
+            _mark_recently_joined(entity)
+            _invalidate_dialogs()
+        elif "INVITEREQUESTSENT" in type(e).__name__.upper() or "INVITE_REQUEST" in msg.upper():
+            # 需审批的频道：申请已提交但还没加入，如实告诉用户，不当成功
+            raise HTTPException(status_code=400, detail="这个频道需要管理员审批，加入申请已提交，等通过后再来")
         elif "PRIVATE" in msg.upper():
             raise HTTPException(status_code=400, detail="这个频道是私密的，需要邀请链接才能加入")
         else:
-            raise HTTPException(status_code=400, detail=f"加入失败：{msg[:200]}")
-    return {"ok": True, "joined": _chat_info(entity)}
+            code, detail = _tg_error(e)
+            raise HTTPException(status_code=code, detail=f"加入失败：{detail}")
+    info = _chat_info(entity)
+    info["joined"] = True  # 实体上的 left 还是加入前的旧值
+    return {"ok": True, "joined": info}
 
 
 class LeaveIn(BaseModel):
@@ -891,6 +1041,7 @@ async def clear_history(request: Request, body: ClearIn):
 
 _FAV_PATH = os.path.join(os.path.dirname(SESSION_PATH) or "data", "favorites.json")
 _FAV_MAX = 2000
+_fav_lock = asyncio.Lock()  # 读-改-写串行：并发 add 不丢条、tmp 不互相覆盖
 
 
 def _fav_read():
@@ -904,10 +1055,16 @@ def _fav_read():
 
 def _fav_write(items):
     os.makedirs(os.path.dirname(_FAV_PATH) or ".", exist_ok=True)
-    tmp = _FAV_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(items, f, ensure_ascii=False)
-    os.replace(tmp, _FAV_PATH)
+    tmp = _FAV_PATH + "." + secrets.token_hex(4) + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False)
+        os.replace(tmp, _FAV_PATH)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 @app.get("/api/favs")
@@ -920,19 +1077,25 @@ async def favs_get(request: Request):
 @app.post("/api/favs")
 async def favs_post(request: Request):
     check_web_auth(request)
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="参数错误")
+    if not isinstance(body, dict) or body.get("action") not in ("add", "del"):
+        raise HTTPException(status_code=400, detail="参数错误")
     try:
         c, m = int(body.get("c")), int(body.get("m"))
     except Exception:
         raise HTTPException(status_code=400, detail="参数错误")
-    items = [x for x in _fav_read() if not (x.get("c") == c and x.get("m") == m)]
-    if body.get("action") == "add":
-        u = str(body.get("u") or "")[:64]
-        link = f"https://t.me/{u}/{m}" if u else f"https://t.me/c/{c}/{m}"
-        items.insert(0, {"c": c, "m": m, "u": u, "ct": str(body.get("ct") or "")[:120],
-                         "t": str(body.get("t") or "")[:200], "l": link, "at": int(time.time())})
-        items = items[:_FAV_MAX]
-    _fav_write(items)
+    async with _fav_lock:
+        items = [x for x in _fav_read() if isinstance(x, dict) and not (x.get("c") == c and x.get("m") == m)]
+        if body.get("action") == "add":
+            u = str(body.get("u") or "")[:64]
+            link = f"https://t.me/{u}/{m}" if u else f"https://t.me/c/{c}/{m}"
+            items.insert(0, {"c": c, "m": m, "u": u, "ct": str(body.get("ct") or "")[:120],
+                             "t": str(body.get("t") or "")[:200], "l": link, "at": int(time.time())})
+            items = items[:_FAV_MAX]
+        _fav_write(items)
     return {"ok": True, "favs": items}
 
 
@@ -955,13 +1118,14 @@ async def leave_channel(request: Request, body: LeaveIn):
         code, detail = _tg_error(e)
         raise HTTPException(status_code=code, detail=detail)
     _invalidate_dialogs()
-    _recently_joined[:] = [e for e in _recently_joined if getattr(e, "id", None) != entity.id]
-    _recently_joined_time.pop(entity.id, None)
-    _entity_cache.pop(entity.id, None)
-    _entity_cache_time.pop(entity.id, None)
+    ekey = _entity_key(entity)
+    _recently_joined[:] = [e for e in _recently_joined if _entity_key(e) != ekey]
+    _recently_joined_time.pop(ekey, None)
+    _entity_cache.pop(ekey, None)
+    _entity_cache_time.pop(ekey, None)
     for uname in list(_entity_cache_by_username.keys()):
         ent = _entity_cache_by_username[uname]
-        if getattr(ent, "id", None) == entity.id:
+        if _entity_key(ent) == ekey:
             _entity_cache_by_username.pop(uname, None)
             _entity_cache_by_username_time.pop(uname, None)
     return {"ok": True, "deleted": info}
@@ -984,18 +1148,26 @@ async def my_channels(request: Request):
         # 预览过但没加入的公开频道也会出现在对话列表里（left=True），不算已加入，别混进列表
         if isinstance(e, (Channel, Chat)) and getattr(e, "left", False):
             continue
-        if (isinstance(e, (Channel, Chat)) or is_bot) and e.id not in seen:
-            seen.add(e.id)
+        if (isinstance(e, (Channel, Chat)) or is_bot) and _entity_key(e) not in seen:
+            seen.add(_entity_key(e))
             out.append(_chat_info(e))
     # 最近加入的只保留 1 小时：以前是重启前一直留着，在 Telegram App 里退了群，
     # 这里还一直顶在前面，点进去才报错。现在超时的直接从列表里清掉。
     now = time.time()
     _recently_joined[:] = [e for e in _recently_joined
-                           if now - _recently_joined_time.get(getattr(e, "id", None), now) <= _RECENTLY_JOINED_TTL]
+                           if now - _recently_joined_time.get(_entity_key(e), now) <= _RECENTLY_JOINED_TTL]
+    alive = {_entity_key(e) for e in _recently_joined}
+    for k in list(_recently_joined_time.keys()):
+        if k not in alive:
+            _recently_joined_time.pop(k, None)
     front = []
     for ent in _recently_joined:
-        if ent.id not in seen:
-            seen.add(ent.id)
+        if isinstance(ent, User) and not getattr(ent, "bot", False):
+            continue  # 普通私聊不进全部频道（旧版本标记过的也过滤掉）
+        if isinstance(ent, (Channel, Chat)) and getattr(ent, "left", False):
+            continue
+        if _entity_key(ent) not in seen:
+            seen.add(_entity_key(ent))
             front.append(_chat_info(ent))
     return {"channels": front + out}
 
@@ -1024,37 +1196,44 @@ async def _channel_entity(client, channel_id: int, username=None):
     # Bot API 格式的负 id 先归一化成 Telethon 的正 id
     if isinstance(channel_id, int) and channel_id < 0 and str(channel_id).startswith("-100"):
         channel_id = int(str(channel_id)[4:])
+    uname = _normalize_username(username) if username else None
+
+    def _by_username():
+        # username 只作解析线索：解析出的实体 id 必须等于 channel_id 才用。
+        # 频道改名后旧用户名可能被别人注册，不校验的话发消息/退出/清空会打错对象。
+        if not uname:
+            return None
+        ent = _cached_entity_by_username(uname[1:].lower())
+        return ent if ent is not None and ent.id == channel_id else None
+
     # 先查缓存：缩略图/视频/流式播放每次都先遍历 1000 个对话会慢还容易 FloodWait
     # 这里走带过期时间的 helper，不直接查字典，否则 30 分钟 TTL 等于没设。
-    _cached = _cached_entity(channel_id)
+    _cached = _cached_entity(channel_id) or _by_username()
     if _cached is not None:
         return _cached
-    uname = _normalize_username(username) if username else None
-    if uname:
-        _cached = _cached_entity_by_username(uname[1:].lower())
-        if _cached is not None:
-            return _cached
     async with _entity_lock:
         # 锁里再查一次：30 张缩略图并发时，第一个遍历完缓存后，后面的直接命中，不再重复遍历
-        _cached = _cached_entity(channel_id)
+        _cached = _cached_entity(channel_id) or _by_username()
         if _cached is not None:
             return _cached
-        if uname:
-            _cached = _cached_entity_by_username(uname[1:].lower())
-            if _cached is not None:
-                return _cached
         for dialog in await _get_dialogs(client):
             if dialog.entity.id == channel_id:
                 return dialog.entity
     if uname:
         try:
             entity = await client.get_entity(uname)
-            _cache_entity(entity)
-            return entity
+            if entity.id == channel_id:
+                _cache_entity(entity)
+                return entity
+            # id 对不上：用户名已换人，绝不能拿它当目标频道，继续走 PeerChannel 兜底
+        except FloodWaitError:
+            raise
         except Exception:
             pass
     try:
         return await client.get_entity(PeerChannel(channel_id))
+    except FloodWaitError:
+        raise
     except Exception:
         raise HTTPException(status_code=404, detail="找不到这个频道，请重新搜索一次再点进入")
 
@@ -1067,11 +1246,22 @@ _MSG_TTL = 1800
 _MSG_MAX = 2000
 
 
+def _msg_key(channel_id, msg_id, msg=None):
+    # key 带 peer 类型：用户 123 和频道 123 的消息不能串。
+    # 存的时候从 msg.peer_id 拿真实类型；查的时候只知道数字 id，三种都试。
+    peer = getattr(msg, "peer_id", None) if msg is not None else None
+    for attr, kind in (("channel_id", "c"), ("chat_id", "g"), ("user_id", "u")):
+        pid = getattr(peer, attr, None)
+        if pid is not None:
+            return (kind, pid, msg_id)
+    return ("c", channel_id, msg_id)
+
+
 def _cache_msg(channel_id, msg):
     if msg is None:
         return
-    key = (channel_id, msg.id)
-    if len(_msg_cache) >= _MSG_MAX:
+    key = _msg_key(channel_id, msg.id, msg)
+    if len(_msg_cache) >= _MSG_MAX and key not in _msg_cache:
         oldest = sorted(_msg_cache.items(), key=lambda kv: kv[1][1])[:500]
         for k, _ in oldest:
             _msg_cache.pop(k, None)
@@ -1079,14 +1269,22 @@ def _cache_msg(channel_id, msg):
 
 
 def _cached_msg(channel_id, msg_id):
-    item = _msg_cache.get((channel_id, msg_id))
-    if item is None:
-        return None
-    msg, ts = item
-    if time.time() - ts > _MSG_TTL:
-        _msg_cache.pop((channel_id, msg_id), None)
-        return None
-    return msg
+    for kind in ("c", "g", "u"):
+        key = (kind, channel_id, msg_id)
+        item = _msg_cache.get(key)
+        if item is None:
+            continue
+        msg, ts = item
+        if time.time() - ts > _MSG_TTL:
+            _msg_cache.pop(key, None)
+            continue
+        return msg
+    return None
+
+
+def _drop_cached_msg(channel_id, msg_id):
+    for kind in ("c", "g", "u"):
+        _msg_cache.pop((kind, channel_id, msg_id), None)
 
 
 async def _get_message(client, channel_id, msg_id, username=None):
@@ -1129,6 +1327,41 @@ class _BytesLRU:
         while self._total > self.max_bytes and self._data:
             _old_key, old_data = self._data.popitem(last=False)
             self._total -= len(old_data)
+
+
+    def clear(self):
+        self._data.clear()
+        self._total = 0
+
+
+# 缩略图/原图/头像并发去重：同一张图 30 个请求同时来只下一次，其余等同一份结果，
+# 不然一页图能把同一头像重复下几十遍，白撞 FloodWait。
+_img_inflight: dict = {}
+
+
+async def _dedup_download(key, factory):
+    task = _img_inflight.get(key)
+    if task is None:
+        task = asyncio.ensure_future(factory())
+        _img_inflight[key] = task
+        task.add_done_callback(lambda _t, k=key: _img_inflight.pop(k, None))
+    return await asyncio.shield(task)
+
+
+async def _download_media_retry(client, channel_id, msg_id, username, **kw):
+    # FileReference 过期时跳过消息缓存重取一次再下（播放路径早有这个处理，图片这边补上），
+    # 不然消息缓存 30 分钟内引用过期，缩略图/原图直接 500。
+    msg = await _get_message(client, channel_id, msg_id, username)
+    if msg is None:
+        return None, None
+    try:
+        return msg, await client.download_media(msg, file=bytes, **kw)
+    except FileReferenceExpiredError:
+        _drop_cached_msg(channel_id, msg_id)
+        msg = await _get_message(client, channel_id, msg_id, username)
+        if msg is None:
+            return None, None
+        return msg, await client.download_media(msg, file=bytes, **kw)
 
 
 def _video_info(msg):
@@ -1214,11 +1447,13 @@ async def thumb(request: Request, channel_id: int, msg_id: int, username: str | 
     key = (channel_id, msg_id)
     data = _thumb_cache.get(key)
     if data is None:
-        msg = await _get_message(client, channel_id, msg_id, username)
-        if msg is None:
-            raise HTTPException(status_code=404, detail="找不到这条视频")
-        # thumb=-1 取最大的那张缩略图；没有缩略图返回 None
-        data = await client.download_media(msg, file=bytes, thumb=-1)
+        async def _dl():
+            # thumb=-1 取最大的那张缩略图；没有缩略图返回 None
+            _msg, d = await _download_media_retry(client, channel_id, msg_id, username, thumb=-1)
+            if _msg is None:
+                raise HTTPException(status_code=404, detail="找不到这条视频")
+            return d
+        data = await _dedup_download(("thumb", channel_id, msg_id), _dl)
         if data is None:
             raise HTTPException(status_code=404, detail="这条视频没有缩略图")
         _thumb_cache.put(key, data)
@@ -1332,12 +1567,8 @@ def _message_info(msg):
             if not sender_name:
                 sender_name = getattr(sender, "title", "") or getattr(sender, "username", "") or None
             sender_username = getattr(sender, "username", None)
-            # User 才有 first_name/last_name，Channel 只有 title，靠这个区分
-            sender_is_user = bool(first or last or getattr(sender, "username", None)) and getattr(sender, "title", None) is None
-            # 更稳妥：User 类型没有 title 属性以外的频道特征，上面已够用；
-            # 如果 sender 是频道，名字就是频道名，前端按频道帖子处理（不显示头像名字）
-            if getattr(sender, "title", None):
-                sender_is_user = False
+            # 直接看类型：以前靠 first_name/title 猜，没名字只有用户名的用户会被误判
+            sender_is_user = isinstance(sender, User)
         except Exception:
             sender_name = None
             sender_username = None
@@ -1362,6 +1593,7 @@ def _message_info(msg):
             "has_comments": has_comments,
             "kind": kind,
             "text": (msg.text or "")[:2000],
+            "text_truncated": len(msg.text or "") > 2000,
             "date": msg.date.isoformat() if msg.date else None,
             "size": doc.size if doc is not None else None,
             "mime": doc.mime_type if doc is not None else None,
@@ -1507,7 +1739,8 @@ async def post_comment(request: Request, body: CommentIn):
             raise HTTPException(status_code=403, detail="这个讨论组不允许发言")
         if "AdminRequired" in name or "ADMIN" in msg:
             raise HTTPException(status_code=403, detail="这个讨论组不允许发言，需要权限")
-        raise HTTPException(status_code=400, detail=f"评论发送失败：{msg[:200]}")
+        code, detail = _tg_error(e)
+        raise HTTPException(status_code=code, detail=f"评论发送失败：{detail}")
     if disc_channel_id:
         _cache_msg(disc_channel_id, sent)
     return {"ok": True, "message": _message_info(sent), "discussion_channel_id": disc_channel_id}
@@ -1553,12 +1786,18 @@ async def callback(request: Request, body: CallbackIn):
     msg = await client.get_messages(entity, ids=body.msg_id)
     if msg is None:
         raise HTTPException(status_code=404, detail="找不到这条消息")
+    # 行列必须落在按钮矩阵内：负数会按 Python 负索引点到最后一行最后一列，
+    # 机器人按钮可能触发删除/确认类动作，绝不能让它回绕。
+    rows = _inline_buttons(msg)
+    if body.row < 0 or body.col < 0 or body.row >= len(rows) or body.col >= len(rows[body.row]):
+        raise HTTPException(status_code=400, detail="按钮位置不对")
     try:
         result = await msg.click(i=body.row, j=body.col)
     except Exception as e:
         if "Timeout" in type(e).__name__ or "timeout" in str(e).lower():
             return {"ok": True, "timeout": True}
-        raise HTTPException(status_code=400, detail=f"点击失败：{str(e)[:200]}")
+        code, detail = _tg_error(e)
+        raise HTTPException(status_code=code, detail=f"点击失败：{detail}")
     if isinstance(result, str):
         return {"ok": True, "url": result}
     if result is None:
@@ -1589,9 +1828,11 @@ async def send_message(request: Request, body: SendIn):
             raise HTTPException(status_code=403, detail="这个频道不允许发言，广播频道只有管理员能发消息")
         if "AdminRequired" in name or "ADMIN" in msg:
             raise HTTPException(status_code=403, detail="这个频道不允许发言，需要管理员权限")
-        raise HTTPException(status_code=400, detail=f"发送失败：{msg[:200]}")
-    # 和没聊过的机器人/人发第一条消息后它才进对话列表：标记一下，回到列表马上能看到
-    if isinstance(entity, User):
+        code, detail = _tg_error(e)
+        raise HTTPException(status_code=code, detail=f"发送失败：{detail}")
+    # 和没聊过的机器人发第一条消息后它才进对话列表：标记一下，回到列表马上能看到。
+    # 普通私聊不标记：全部频道列表不收私聊。
+    if isinstance(entity, User) and getattr(entity, "bot", False):
         _mark_recently_joined(entity)
         _invalidate_dialogs()
     return {"ok": True, "message": _message_info(sent)}
@@ -1615,15 +1856,20 @@ async def avatar(request: Request, channel_id: int, msg_id: int, username: str |
     sender_id = getattr(msg, "sender_id", None)
     if sender is None or sender_id is None:
         raise HTTPException(status_code=404, detail="这条消息没有发送人头像")
-    data = _avatar_cache.get(sender_id)
+    akey = _entity_key(sender)  # 带类型：用户 123 和频道 123 的头像不能串
+    data = _avatar_cache.get(akey)
     if data is None:
-        try:
-            data = await client.download_profile_photo(sender, file=bytes)
-        except Exception:
-            data = None
+        async def _dl():
+            try:
+                return await client.download_profile_photo(sender, file=bytes)
+            except FloodWaitError:
+                raise
+            except Exception:
+                return None
+        data = await _dedup_download(("avatar",) + akey, _dl)
         if not data:
             raise HTTPException(status_code=404, detail="发送人没有头像")
-        _avatar_cache.put(sender_id, data)
+        _avatar_cache.put(akey, data)
     return Response(content=data, media_type=_sniff_image_type(data),
                     headers={"Cache-Control": "private, max-age=86400"})
 
@@ -1635,10 +1881,12 @@ async def photo(request: Request, channel_id: int, msg_id: int, username: str | 
     key = (channel_id, msg_id)
     data = _photo_cache.get(key)
     if data is None:
-        msg = await _get_message(client, channel_id, msg_id, username)
-        if msg is None or not msg.photo:
-            raise HTTPException(status_code=404, detail="这条消息没有图片")
-        data = await client.download_media(msg, file=bytes)
+        async def _dl():
+            _msg, d = await _download_media_retry(client, channel_id, msg_id, username)
+            if _msg is None or not _msg.photo:
+                raise HTTPException(status_code=404, detail="这条消息没有图片")
+            return d
+        data = await _dedup_download(("photo", channel_id, msg_id), _dl)
         if data is None:
             raise HTTPException(status_code=404, detail="图片下载失败")
         _photo_cache.put(key, data)
@@ -1695,7 +1943,10 @@ except ValueError:
 _cc_index = OrderedDict()  # 文件名 -> 大小，按最近使用排序
 _cc_size = 0
 _cc_pending = {}  # (doc_id, chunk_start) -> Task，同一块只下一次
+_cc_waiters = {}  # (doc_id, chunk_start) -> 等待者数，最后一个等待者断开才取消下载
 _prefetch_sem = asyncio.Semaphore(2)
+_prefetch_queued = set()  # 已排队等信号量的预读块：spawn 前先登记，同一块不重复排队堆积
+_prefetch_wanted = {}  # doc_id -> 最近一次播放交出块的时间，停播超过 30 秒的排队预读直接放弃
 import threading as _thr
 _cc_lock = _thr.Lock()
 
@@ -1709,6 +1960,15 @@ def _cc_init():
         fs = []
         for n in os.listdir(_CC_DIR):
             fp = os.path.join(_CC_DIR, n)
+            if n.endswith(".tmp"):
+                # 上次写一半崩掉的残留：不是完整块，清掉，也不当缓存计数
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
+                continue
+            if not re.fullmatch(r"\d+_\d+", n):
+                continue  # 不是缓存文件（用户放的别的东西）：不计数、淘汰时也不删
             try:
                 st = os.stat(fp)
                 fs.append((st.st_mtime, n, st.st_size))
@@ -1765,8 +2025,8 @@ def _cc_put_l(name, data):
     global _cc_size
     if not _CC_MAX or name in _cc_index:
         return
+    tmp = os.path.join(_CC_DIR, name + "." + secrets.token_hex(4) + ".tmp")
     try:
-        tmp = os.path.join(_CC_DIR, name + ".tmp")
         with open(tmp, "wb") as f:
             f.write(data)
         os.replace(tmp, os.path.join(_CC_DIR, name))
@@ -1775,6 +2035,11 @@ def _cc_put_l(name, data):
         _cc_evict()
     except OSError:
         pass
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 _cc_init()
@@ -1833,8 +2098,20 @@ async def _download_one_chunk(client, media, total, chunk_start, chunk_len):
         t = asyncio.ensure_future(_cc_fetch(client, media, total, chunk_start, full, name))
         _cc_pending[key] = t
         t.add_done_callback(lambda _t, k=key: _cc_pending.pop(k, None))
-    # shield：浏览器断开取消的是我们这次等待，块照样下完进缓存（预读和别的请求可能也在等它）
-    data = await asyncio.shield(t)
+    # 等待者计数：预读/别的请求也在等同一块时，浏览器断开只取消自己这次等待，
+    # 块照样下完进缓存；只有纯播放独占的块，断开就取消下载、放出名额，
+    # 不让已放弃的下载占着 _download_sem 饿死拖动后的新位置。
+    _cc_waiters[key] = _cc_waiters.get(key, 0) + 1
+    try:
+        data = await asyncio.shield(t)
+    except asyncio.CancelledError:
+        if _cc_waiters.get(key, 0) <= 1 and key not in _prefetch_queued:
+            t.cancel()
+        raise
+    finally:
+        _cc_waiters[key] = _cc_waiters.get(key, 1) - 1
+        if _cc_waiters[key] <= 0:
+            _cc_waiters.pop(key, None)
     return data[:chunk_len]
 
 
@@ -1852,20 +2129,33 @@ def _prefetch(client, media, total, after):
     did = _doc_id(media)
     if did is None:
         return
+    _prefetch_wanted[did] = time.time()
+    if len(_prefetch_wanted) > 1000:  # 只留最近的，防长期运行缓慢增长
+        for k in sorted(_prefetch_wanted, key=_prefetch_wanted.get)[:500]:
+            _prefetch_wanted.pop(k, None)
     p = (after // _CHUNK) * _CHUNK
     for _ in range(_PREFETCH):
         if p >= total:
             break
         key = (did, p)
-        if key not in _cc_pending and _cc_name(did, p) not in _cc_index:
+        # spawn 前先登记占位：以前任务要等拿到信号量才登记，同一块被反复 spawn，
+        # 长视频能堆出几万个待执行任务，播放结束后还继续把旧位置后面的块下完。
+        if key not in _cc_pending and key not in _prefetch_queued and _cc_name(did, p) not in _cc_index:
+            _prefetch_queued.add(key)
             async def run(p=p, key=key):
-                async with _prefetch_sem:
-                    if key in _cc_pending or _cc_name(did, p) in _cc_index:
-                        return
-                    try:
-                        await _download_one_chunk(client, media, total, p, min(_CHUNK, total - p))
-                    except BaseException:
-                        pass
+                try:
+                    async with _prefetch_sem:
+                        # 排队期间播放已停（30 秒没交出新块）：放弃，别白下流量
+                        if time.time() - _prefetch_wanted.get(did, 0) > 30:
+                            return
+                        if key in _cc_pending or _cc_name(did, p) in _cc_index:
+                            return
+                        try:
+                            await _download_one_chunk(client, media, total, p, min(_CHUNK, total - p))
+                        except BaseException:
+                            pass
+                finally:
+                    _prefetch_queued.discard(key)
             asyncio.ensure_future(run())
         p += _CHUNK
 
@@ -1903,12 +2193,19 @@ async def _refresh_media(client, channel_id, msg_id, username=None, q=None):
     # 新消息里的媒体引用是新的，旧引用再下就会一直过期。取不到就返回 None，调用方再报错。
     if channel_id is None or msg_id is None:
         return None
-    _msg_cache.pop((channel_id, msg_id), None)
+    _drop_cached_msg(channel_id, msg_id)
     try:
         msg = await _get_message(client, channel_id, msg_id, username)
     except Exception:
         return None
-    return _pick_media(msg, q)[0] if msg is not None else None
+    if msg is None:
+        return None
+    media, doc = _pick_media(msg, q)
+    if q and (doc is None or doc.id != q):
+        # 低清版本已不存在：不能回落原画——调用方 total 还是低清大小，
+        # 拿原画按低清长度下会拼出错误内容。返回 None 让上层报错重开。
+        return None
+    return media
 
 
 async def _parallel_gen(client, media, total, start, end, channel_id=None, msg_id=None, username=None, q=None):
@@ -2053,6 +2350,40 @@ async def _parallel_gen(client, media, total, start, end, channel_id=None, msg_i
     return
 
 
+def _clear_all_caches():
+    # Telegram 退出登录后清掉上一个账号的全部缓存（收藏是用户自己的链接，不清）。
+    # 不清的话换账号登录，消息/实体/图片/分块缓存还命中旧账号的私密内容。
+    global _cc_size
+    _entity_cache.clear()
+    _entity_cache_time.clear()
+    _entity_cache_by_username.clear()
+    _entity_cache_by_username_time.clear()
+    _recently_joined[:] = []
+    _recently_joined_time.clear()
+    _invalidate_dialogs()
+    _msg_cache.clear()
+    _thumb_cache.clear()
+    _photo_cache.clear()
+    _avatar_cache.clear()
+    _head_cache.clear()
+    _enc_key_cache.clear()
+    _img_inflight.clear()
+    _prefetch_queued.clear()
+    _prefetch_wanted.clear()
+    for t in list(_cc_pending.values()):
+        t.cancel()
+    _cc_pending.clear()
+    _cc_waiters.clear()
+    with _cc_lock:
+        for n in list(_cc_index.keys()):
+            try:
+                os.remove(os.path.join(_CC_DIR, n))
+            except OSError:
+                pass
+        _cc_index.clear()
+        _cc_size = 0
+
+
 # ---------- 加密流接口：只回 200 + application/octet-stream，没有任何视频特征 ----------
 def _blob_resp(kind: str, body=b""):
     # 出错也是 200：Cloudflare 那头看不出哪次是错、哪次是视频，只看到一次空的 octet-stream。
@@ -2134,6 +2465,8 @@ async def blob(request: Request, body: BlobIn):
         return _blob_resp("auth")
     try:
         msg = await _get_message(client, body.c, body.m, body.u)
+    except FloodWaitError:
+        return _blob_resp("flood")  # 限流不是"视频不存在"，别误报 nf 让 SW 当永久失败
     except Exception:
         msg = None
     if msg is None:
@@ -2263,26 +2596,37 @@ async def stream(request: Request, channel_id: int, msg_id: int, username: str |
     if msg is None:
         raise HTTPException(status_code=404, detail="找不到这条视频")
     media, doc = _pick_media(msg, q)
-    if media is None or doc is None:
+    if media is None or doc is None or not getattr(doc, "size", None):
         raise HTTPException(status_code=404, detail="这条消息没有视频")
-    total = doc.size
+    total = int(doc.size)
     mime = doc.mime_type or "video/mp4"
+    # mime 白名单：频道能发任意文档，text/html 内联返回会在 tgweb 同源下执行（XSS 面）。
+    # 只有 video/audio 内联播放，其余一律 octet-stream + attachment 下载。
+    inline = mime.startswith("video/") or mime.startswith("audio/")
+    if not inline:
+        mime = "application/octet-stream"
     range_header = request.headers.get("range")
     parsed = _parse_range(range_header, total)
     if parsed is None:
         return Response(status_code=416, headers={"Content-Range": f"bytes */{total}"})
     start, end = parsed
-    # 开放式 Range（bytes=X-，不是后缀 bytes=-N、不是闭合 bytes=X-Y、不是无 Range）才封顶 16MB：
-    # 拖进度、关播放器时旧请求不用等发现断开才停，最多白费 16MB；浏览器拿到 206 + 真实 Content-Range 后
-    # 需要更多数据时会自己接着要下一段，播放不受影响。无 Range 的整文件请求不封顶，否则直接下载会被截断。
-    if range_header and re.fullmatch(r"bytes=\d+-", range_header.strip()):
+    # 所有 Range（开放/闭合/后缀）都封顶 16MB：拖进度、关播放器时旧请求不用等发现断开才停，
+    # 最多白费 16MB；浏览器拿到 206 + 真实 Content-Range 后需要更多数据时会自己接着要下一段，
+    # 播放不受影响。无 Range 的整文件请求不封顶，否则直接下载会被截断。
+    if range_header:
         end = min(end, start + _RANGE_CAP - 1)
     length = end - start + 1
 
     headers = {"Accept-Ranges": "bytes", "Content-Length": str(length),
                "Cache-Control": "private, no-store"}
+    if not inline:
+        headers["Content-Disposition"] = "attachment"
     if range_header:
         headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+    if request.method == "HEAD":
+        # HEAD 只回头不下数据：以前会真跑生成器把整段从 Telegram 下一遍
+        return Response(content=b"", status_code=206 if range_header else 200,
+                        media_type=mime, headers=headers)
 
     head = _head_cache.get((channel_id, msg_id, q or 0))
     if head is not None and start < len(head):

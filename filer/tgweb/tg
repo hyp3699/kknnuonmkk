@@ -21,12 +21,41 @@
 #   tg help           帮助
 # 改完 api_id / api_hash / 删除后会自动重启服务，不用再手动 docker compose。
 # api_hash 不走网页，只在服务器终端里输入，终端输入时不回显。
+umask 077   # 新建的 .env/session 等文件默认只有自己能读，不留可读窗口
 APP_DIR="${TG_APP_DIR:-/root/telegram-stream}"
 if [ ! -d "$APP_DIR" ] && [ -d "$HOME/telegram-stream" ]; then
   APP_DIR="$HOME/telegram-stream"
 fi
 ENV_FILE="$APP_DIR/.env"
 COMPOSE_FILE="$APP_DIR/docker-compose.yml"
+
+# ---------- 安装目录防护 ----------
+# TG_APP_DIR/TGWEB_DIR 写错时，卸载 rm -rf、更新覆盖代码都可能伤到系统目录。
+# 系统目录和一级目录一律拒绝；删除/搬移前还必须确认目录里有 tgweb 标记文件。
+_is_system_dir() {
+  case "$1" in
+    /|/root|/etc|/home|/usr|/var|/opt|/bin|/sbin|/boot|/dev|/proc|/sys|/tmp|/lib|/lib64) return 0 ;;
+  esac
+  case "$1" in
+    /*/*) return 1 ;;   # 至少两级，如 /root/telegram-stream
+    *) return 0 ;;      # 一级目录或相对路径都不行
+  esac
+}
+_is_tgweb_dir() { [ -f "$1/docker-compose.yml" ] && [ -f "$1/app.py" ]; }
+# nginx 配置是不是 tgweb 的：tgweb-domain* 是自己的；sites-available/video 这种通用名
+# 必须带 tgweb 特征（写了 tgweb/telegram-stream，或 server_name 和已绑域名一致）才许改/删，
+# 免得误伤服务器上另一个反代本机端口的无关站点。
+_nginx_is_tgweb() {
+  case "$1" in */tgweb-domain.conf|*/tgweb-domain-*.conf) return 0 ;; esac
+  grep -qiE 'tgweb|telegram-stream' "$1" 2>/dev/null && return 0
+  local _dom=""
+  if [ -f /etc/nginx/conf.d/tgweb-domain.conf ]; then
+    _dom=$(awk '$1=="server_name"{sub(/;$/,"",$2); print $2; exit}' /etc/nginx/conf.d/tgweb-domain.conf 2>/dev/null)
+  fi
+  [ -n "$_dom" ] && grep -qE "server_name[^;]*[[:space:]]${_dom}([[:space:];]|$)" "$1" 2>/dev/null && return 0
+  return 1
+}
+
 
 get_val() {
   # 从 .env 里取某个键，不用 source，避免特殊字符出问题
@@ -87,7 +116,8 @@ PY
 
 # 手工输入的账号/密码里有没有 .env 认错的字符（$ # ' " \ 和空白）；有就返回 0。
 _bad_env_char() {
-  python3 -c 'import sys; v=sys.argv[1]; bad=[chr(36),chr(35),chr(39),chr(34),chr(92)]; sys.exit(0 if any(c in v for c in bad) or any(c.isspace() for c in v) else 1)' "$1"
+  # 值走环境变量不走 argv：密码不出现在 ps 里
+  VAL="$1" python3 -c 'import os,sys; v=os.environ.get("VAL",""); bad=[chr(36),chr(35),chr(39),chr(34),chr(92)]; sys.exit(0 if any(c in v for c in bad) or any(c.isspace() for c in v) else 1)'
 }
 
 mask_hash() {
@@ -200,15 +230,51 @@ restart_service() {
 TG_RAW="${TG_RAW:-https://raw.githubusercontent.com/hyp3699/kknnuonmkk/main/filer/tgweb}"
 TG_FILES=".env.example .gitignore Dockerfile README.md app.py docker-compose.yml index.html install.sh requirements.txt sw.js tg tg-domain.sh"
 tg_fetch_code() {
-  local dir="$1" tmp f
+  local dir="$1" tmp f prev newprev
+  if _is_system_dir "$dir"; then
+    echo "安装目录 $dir 是系统目录或一级目录，拒绝往里面写代码。检查 TG_APP_DIR/TGWEB_DIR。"
+    return 1
+  fi
+  # 已有非空目录但不像 tgweb（没有 docker-compose.yml）：别把代码文件覆盖进别人的目录
+  if [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ] && [ ! -f "$dir/docker-compose.yml" ]; then
+    echo "$dir 里已有别的东西且不像 tgweb 安装目录，拒绝覆盖。换个目录或先手动处理。"
+    return 1
+  fi
   tmp="$(mktemp -d)" || return 1
   for f in $TG_FILES; do
     curl -fsSL --connect-timeout 10 --max-time 120 "$TG_RAW/$f?t=$(date +%s)" -o "$tmp/$f" || { echo "下载失败：$f，代码没动。"; rm -rf "$tmp"; return 1; }
   done
-  mkdir -p "$dir/data"
-  for f in $TG_FILES; do cp -f "$tmp/$f" "$dir/$f"; done
+  mkdir -p "$dir/data" || { rm -rf "$tmp"; return 1; }
+  # 更新前把现有代码备份到 .prev-code：构建失败时 tg_rollback_code 能整套换回去
+  prev="$dir/.prev-code"
+  if [ -f "$dir/app.py" ]; then
+    newprev="$(mktemp -d "$dir/.prev.XXXXXX")" || { rm -rf "$tmp"; return 1; }
+    for f in $TG_FILES; do [ -f "$dir/$f" ] && cp -f "$dir/$f" "$newprev/$f"; done
+    rm -rf "$prev"
+    mv "$newprev" "$prev"
+  fi
+  # 逐文件原子替换：先拷到同目录临时文件再 mv，断电/被杀也不会留下写一半的文件
+  for f in $TG_FILES; do
+    local _t
+    _t="$(mktemp "$dir/.tmp.XXXXXX")" || { rm -rf "$tmp"; tg_rollback_code "$dir"; return 1; }
+    if ! cp -f "$tmp/$f" "$_t" || ! mv -f "$_t" "$dir/$f"; then
+      rm -f "$_t"; rm -rf "$tmp"; tg_rollback_code "$dir"; return 1
+    fi
+  done
   chmod +x "$dir/tg" "$dir/tg-domain.sh" "$dir/install.sh" 2>/dev/null
   rm -rf "$tmp" "$dir/.git"   # 以前 git clone 装的：去掉 .git，以后只从哈哈仓库更新
+}
+# 把 .prev-code 里的上一版代码换回去（更新构建失败时用），同样逐文件原子替换
+tg_rollback_code() {
+  local dir="$1" f _t
+  [ -d "$dir/.prev-code" ] || return 1
+  for f in $TG_FILES; do
+    [ -f "$dir/.prev-code/$f" ] || continue
+    _t="$(mktemp "$dir/.tmp.XXXXXX")" || return 1
+    cp -f "$dir/.prev-code/$f" "$_t" && mv -f "$_t" "$dir/$f" || { rm -f "$_t"; return 1; }
+  done
+  chmod +x "$dir/tg" "$dir/tg-domain.sh" "$dir/install.sh" 2>/dev/null
+  echo "已回滚到上一版代码（.prev-code）。"
 }
 do_update() {
   # 更新：从哈哈仓库下载最新代码覆盖，.env 和 data/ 里的 session 不动
@@ -217,11 +283,13 @@ do_update() {
   echo "代码已更新。"
   # 更新 tg/tg-domain 脚本：正在运行的 tg 本身不能用 cp 直接覆盖（会改正在读的文件），
   # 先拷到临时文件再 mv 过去，mv 换 inode，正在运行的旧文件读完这一轮不受影响。
+  # 临时文件用 mktemp 在目标目录里建：固定 /tmp 名可被本地用户预放符号链接劫持 root 写文件
+  local _bin_tmp
   if [ -f "$APP_DIR/tg" ]; then
-    cp "$APP_DIR/tg" /tmp/tg.new && chmod +x /tmp/tg.new && mv /tmp/tg.new /usr/local/bin/tg 2>/dev/null || echo "注意：/usr/local/bin/tg 没更新成功，请手动拷 $APP_DIR/tg 过去。"
+    _bin_tmp="$(mktemp /usr/local/bin/.tg.XXXXXX 2>/dev/null)" && cp "$APP_DIR/tg" "$_bin_tmp" && chmod +x "$_bin_tmp" && mv -f "$_bin_tmp" /usr/local/bin/tg || { rm -f "$_bin_tmp"; echo "注意：/usr/local/bin/tg 没更新成功，请手动拷 $APP_DIR/tg 过去。"; }
   fi
   if [ -f "$APP_DIR/tg-domain.sh" ]; then
-    cp "$APP_DIR/tg-domain.sh" /tmp/tg-domain.new && chmod +x /tmp/tg-domain.new && mv /tmp/tg-domain.new /usr/local/bin/tg-domain 2>/dev/null || echo "注意：/usr/local/bin/tg-domain 没更新成功，请手动拷 $APP_DIR/tg-domain.sh 过去。"
+    _bin_tmp="$(mktemp /usr/local/bin/.tg-domain.XXXXXX 2>/dev/null)" && cp "$APP_DIR/tg-domain.sh" "$_bin_tmp" && chmod +x "$_bin_tmp" && mv -f "$_bin_tmp" /usr/local/bin/tg-domain || { rm -f "$_bin_tmp"; echo "注意：/usr/local/bin/tg-domain 没更新成功，请手动拷 $APP_DIR/tg-domain.sh 过去。"; }
   fi
   # 升级上来的老用户 .env 里只有 WEB_PASSWORD、没有 WEB_USERNAME：不用做任何事就能继续用
   # （登录页账号留空），这里只温和提醒一句可以加个账号，不去改 .env、不强制重启。
@@ -236,8 +304,14 @@ do_update() {
     echo "找不到 $COMPOSE_FILE，代码已更新，改完配置后请手动重启服务。"
     return 1
   fi
+  # 容器现在以非 root 用户（10001）跑：data 属主先转过去，session 才读得到（入口脚本也会兜底 chown）
+  chown -R 10001:10001 "$APP_DIR/data" 2>/dev/null || true
   (cd "$APP_DIR" && docker compose up -d --build) || {
-    echo "重建失败：请确认你是用 root 身份运行，并且 Docker 已安装。"
+    echo "重建失败，正在回滚到上一版代码并重新构建…"
+    if tg_rollback_code "$APP_DIR"; then
+      (cd "$APP_DIR" && docker compose up -d --build) && echo "已回滚并恢复上一版服务。" || echo "回滚后重建也失败，请看 docker compose logs。"
+    fi
+    echo "请确认你是用 root 身份运行，并且 Docker 已安装。"
     return 1
   }
   _migrate_nginx_port
@@ -252,6 +326,7 @@ _migrate_nginx_port() {
   local f changed=()
   for f in /etc/nginx/conf.d/tgweb-domain.conf /etc/nginx/conf.d/tgweb-domain-*.conf /etc/nginx/sites-available/video; do
     [ -f "$f" ] || continue
+    _nginx_is_tgweb "$f" || continue   # 通用名的 video 站点没 tgweb 特征就不碰，免得误伤无关服务
     local need=0
     grep -q "127.0.0.1:8000" "$f" 2>/dev/null && need=1
     # 同时补上清空 CF-Connecting-IP 的一行：程序现在认这个头，nginx 不清空的话，直连 nginx 的人能伪造 IP 绕过登录限流。
@@ -327,6 +402,10 @@ do_set_hash() {
   local hash="$1"
   if [ -z "$hash" ]; then
     echo "api_hash 不能为空。"
+    return 1
+  fi
+  if _bad_env_char "$hash"; then
+    echo "api_hash 含美元符、井号、引号、空格或反斜杠，写进 .env 会被认错或注入，已取消。正常 api_hash 是 32 位十六进制。"
     return 1
   fi
   set_val TG_API_HASH "$hash"
@@ -632,7 +711,7 @@ _github_backup_repo_info() {
   local repo="$1" tok="$2" tmpdir="$3" body http
   printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\nheader = "X-GitHub-Api-Version: 2022-11-28"\n' "$tok" > "$tmpdir/curl.conf"
   chmod 600 "$tmpdir/curl.conf"
-  body="$(curl -s -K "$tmpdir/curl.conf" -w "\n%{http_code}" "https://api.github.com/repos/$repo" 2>/dev/null)"
+  body="$(curl -s --connect-timeout 10 --max-time 120 -K "$tmpdir/curl.conf" -w "\n%{http_code}" "https://api.github.com/repos/$repo" 2>/dev/null)"
   http="$(echo "$body" | tail -1)"
   body="$(echo "$body" | sed '$d')"
   if [ "$http" = "401" ]; then echo "GitHub Token 无效或已过期（401），请检查 Token 和仓库权限。"; return 1; fi
@@ -642,7 +721,7 @@ _github_backup_repo_info() {
 }
 
 do_sync_session() {
-  local repo tok sess tmpdir body http priv branch sha b64
+  local repo tok sess tmpdir body http priv branch sha b64 repo_name
   # 先删掉旧版本可能存进 .env 的仓库和 Token，新的同步/恢复都不保存
   _clear_backup_config
   sess="$APP_DIR/data/tg.session"
@@ -668,23 +747,27 @@ do_sync_session() {
   if [ -f "$COMPOSE_FILE" ]; then
     (cd "$APP_DIR" && docker compose down) || { echo "停服务失败，已取消同步，服务没动。"; rm -rf "$tmpdir"; unset tok repo BACKUP_REPO BACKUP_TOKEN; _clear_backup_config; return 1; }
   fi
-  body="$(curl -s -K "$tmpdir/curl.conf" -w "\n%{http_code}" "https://api.github.com/repos/$repo/contents/tg.session?ref=$branch" 2>/dev/null)"
+  body="$(curl -s --connect-timeout 10 --max-time 120 -K "$tmpdir/curl.conf" -w "\n%{http_code}" "https://api.github.com/repos/$repo/contents/tg.session?ref=$branch" 2>/dev/null)"
   http="$(echo "$body" | tail -1)"
   body="$(echo "$body" | sed '$d')"
   sha=""
   if [ "$http" = "200" ]; then sha="$(echo "$body" | python3 -c "import sys,json; print(json.load(sys.stdin).get('sha',''))" 2>/dev/null)"; fi
   b64="$(base64 -w0 "$sess" 2>/dev/null || base64 "$sess" | tr -d '\n')"
-  if [ -n "$sha" ]; then
-    python3 -c "import json,sys; print(json.dumps({'message':'sync session','content':sys.argv[1],'sha':sys.argv[2],'branch':sys.argv[3]}))" "$b64" "$sha" "$branch" > "$tmpdir/payload.json"
-  else
-    python3 -c "import json,sys; print(json.dumps({'message':'sync session','content':sys.argv[1],'branch':sys.argv[2]}))" "$b64" "$branch" > "$tmpdir/payload.json"
-  fi
-  body="$(curl -s -K "$tmpdir/curl.conf" -w "\n%{http_code}" -X PUT -H "Content-Type: application/json" -d @"$tmpdir/payload.json" "https://api.github.com/repos/$repo/contents/tg.session" 2>/dev/null)"
+  # session 的 base64 走环境变量不走 argv：ps aux 里看不到（拿到它等于免验证码登录）
+  B64="$b64" SHA="$sha" BRANCH="$branch" python3 - << 'PY' > "$tmpdir/payload.json"
+import json, os
+d = {"message": "sync session", "content": os.environ["B64"], "branch": os.environ["BRANCH"]}
+if os.environ.get("SHA"):
+    d["sha"] = os.environ["SHA"]
+print(json.dumps(d))
+PY
+  body="$(curl -s --connect-timeout 10 --max-time 120 -K "$tmpdir/curl.conf" -w "\n%{http_code}" -X PUT -H "Content-Type: application/json" -d @"$tmpdir/payload.json" "https://api.github.com/repos/$repo/contents/tg.session" 2>/dev/null)"
   http="$(echo "$body" | tail -1)"
+  repo_name="$repo"
   rm -rf "$tmpdir"; unset tok repo b64 sha BACKUP_REPO BACKUP_TOKEN; _clear_backup_config
   if [ -f "$COMPOSE_FILE" ]; then (cd "$APP_DIR" && docker compose up -d) 2>/dev/null || echo "警告：同步后重启服务失败，请手动跑 tg restart。"; fi
   if [ "$http" = "201" ] || [ "$http" = "200" ]; then
-    echo "session 已同步到私有仓库 $repo，仓库和 Token 已经删掉，没有保存到服务器。"
+    echo "session 已同步到私有仓库 $repo_name，仓库和 Token 已经删掉，没有保存到服务器。"
     return 0
   else
     echo "同步失败（HTTP $http），请检查 Token 权限和仓库名，服务已重启，仓库和 Token 已经删掉，没有保存到服务器。"
@@ -693,12 +776,12 @@ do_sync_session() {
 }
 
 do_restore_session() {
-  local repo tok tmpdir body http priv branch
+  local repo tok tmpdir body http priv branch repo_name
   _clear_backup_config
   command -v curl >/dev/null 2>&1 || { echo "找不到 curl，请先装 curl。"; return 1; }
   BACKUP_REPO=""; BACKUP_TOKEN=""
   if ! _prompt_backup_config; then return 1; fi
-  repo="$BACKUP_REPO"; tok="$BACKUP_TOKEN"
+  repo="$BACKUP_REPO"; tok="$BACKUP_TOKEN"; repo_name="$repo"
   tmpdir="$(mktemp -d)"
   chmod 700 "$tmpdir"
   body="$(_github_backup_repo_info "$repo" "$tok" "$tmpdir")"
@@ -711,7 +794,7 @@ do_restore_session() {
   fi
   printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github.raw"\n' "$tok" > "$tmpdir/curl-raw.conf"
   chmod 600 "$tmpdir/curl-raw.conf"
-  http="$(curl -s -K "$tmpdir/curl-raw.conf" -o "$tmpdir/tg.session" -w "%{http_code}" "https://api.github.com/repos/$repo/contents/tg.session?ref=$branch" 2>/dev/null)"
+  http="$(curl -s --connect-timeout 10 --max-time 120 -K "$tmpdir/curl-raw.conf" -o "$tmpdir/tg.session" -w "%{http_code}" "https://api.github.com/repos/$repo/contents/tg.session?ref=$branch" 2>/dev/null)"
   if [ "$http" = "401" ]; then echo "GitHub Token 无效或已过期（401）。"; rm -rf "$tmpdir"; unset tok repo BACKUP_REPO BACKUP_TOKEN; _clear_backup_config; return 1; fi
   if [ "$http" = "404" ]; then echo "备份仓库里没有 tg.session，先在旧服务器上跑 tg sync-session 同步一次。"; rm -rf "$tmpdir"; unset tok repo BACKUP_REPO BACKUP_TOKEN; _clear_backup_config; return 1; fi
   if [ "$http" != "200" ]; then echo "下载备份失败（HTTP $http）。"; rm -rf "$tmpdir"; unset tok repo BACKUP_REPO BACKUP_TOKEN; _clear_backup_config; return 1; fi
@@ -731,7 +814,7 @@ do_restore_session() {
   chmod 600 "$APP_DIR/data/tg.session"
   rm -rf "$tmpdir"; unset tok repo BACKUP_REPO BACKUP_TOKEN; _clear_backup_config
   if [ -f "$COMPOSE_FILE" ]; then (cd "$APP_DIR" && docker compose up -d) 2>/dev/null || echo "警告：恢复后重启服务失败，请手动跑 tg restart。"; fi
-  echo "session 已从私有仓库 $repo 恢复，仓库和 Token 已经删掉，没有保存到服务器，打开网页输网页密码，应该直接显示已登录，不用收验证码。"
+  echo "session 已从私有仓库 $repo_name 恢复，仓库和 Token 已经删掉，没有保存到服务器，打开网页输网页密码，应该直接显示已登录，不用收验证码。"
 }
 
 do_del() {
@@ -773,8 +856,12 @@ do_uninstall() {
     echo "已取消。"
     return 1
   fi
-  if [ -z "$APP_DIR" ] || [ "$APP_DIR" = "/" ]; then
-    echo "安装目录不对，已取消。"
+  if [ -z "$APP_DIR" ] || _is_system_dir "$APP_DIR"; then
+    echo "安装目录 $APP_DIR 是系统目录或一级目录，拒绝删除。检查 TG_APP_DIR。"
+    return 1
+  fi
+  if [ -d "$APP_DIR" ] && ! _is_tgweb_dir "$APP_DIR"; then
+    echo "$APP_DIR 里没有 tgweb 标记文件（docker-compose.yml + app.py），不像 tgweb 安装目录，拒绝删除。"
     return 1
   fi
   echo "正在卸载……"
@@ -790,7 +877,8 @@ do_uninstall() {
   # 卸载后 nginx 一 reload 就会去连一个已经不存在的服务。
   rm -f /etc/nginx/conf.d/tgweb.conf
   for f in /etc/nginx/sites-available/video /etc/nginx/sites-enabled/video; do
-    if [ -f "$f" ] && grep -qE "127\.0\.0\.1:(8000|9393)" "$f" 2>/dev/null; then
+    # 只删带 tgweb 特征的 video 站点，无关服务反代本机 8000/9393 的配置不碰
+    if [ -f "$f" ] && _nginx_is_tgweb "$f" && grep -qE "127\.0\.0\.1:(8000|9393)" "$f" 2>/dev/null; then
       rm -f "$f"
     fi
   done
@@ -939,6 +1027,17 @@ menu() {
 if [ "$(id -u)" = "0" ] && [ "${1:-}" != "uninstall" ]; then
   _migrate_nginx_port || true
 fi
+
+# 配置类命令要求安装目录真实存在且是 tgweb：目录写错时报错，不自动建空目录把配置写进空气
+case "${1:-}" in
+  set-id|set-hash|del|reset-auth|reset-account|reset-password|reset-pw|reset-path|path-on|path-off|set-parallel|sync-session|backup-session|restore-session|domain|restart|"")
+    if [ -z "$TG_NO_RESTART" ] && ! _is_tgweb_dir "$APP_DIR"; then
+      echo "找不到 tgweb 安装目录：$APP_DIR（里面应有 docker-compose.yml 和 app.py）。"
+      echo "装在别的目录就用 TG_APP_DIR=<目录> tg …，还没装就先跑一键安装。"
+      exit 1
+    fi
+    ;;
+esac
 
 case "${1:-}" in
   status) show_status ;;

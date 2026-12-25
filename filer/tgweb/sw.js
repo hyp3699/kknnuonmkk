@@ -22,6 +22,7 @@ const FIRST_SEG = 2 * 1024 * 1024;       // 每次响应的第一段只要 2MB�
 const SW_WINDOW = 32 * 1024 * 1024;      // SW 给 <video> 的单次响应上限（只在浏览器内部，不出网），后面的段按服务端 cap（默认 8MB）一段段要
                                          // 大了会被 Cloudflare 边缘缓冲/524，起播就卡死
 const KEY_TTL = 5 * 60 * 1000;         // 会话密钥在 SW 内存里留 5 分钟
+const BLOB_TIMEOUT_MS = 30 * 1000;     // blob 连接/读流 stall 超时：挂死就掐掉换域名，别一直转圈
 const META_TTL = 60 * 1000;            // 视频大小/mime 缓存 1 分钟
 
 // SW 的作用域就是部署路径（例如 /abc123/），所有接口都相对它拼，子路径部署不用改代码。
@@ -32,6 +33,8 @@ if (typeof self !== 'undefined' && self.registration && typeof self.registration
 
 let keyCache = null;      // {at, kid, key, frame, cap}
 let keyPending = null;
+let keySeq = 0;           // getKeys 序号：force 并发时只认最后一次的结果，旧密钥不覆盖新密钥
+let cacheGen = 0;         // resetCaches 代次：退出登录后，在飞请求完成也不许把旧缓存写回来
 const metaCache = new Map();  // "c:m:u" -> {at, size, mime, frame, cap}
 
 // ---------- CDN 域名：页面（哈哈 🌐 里选的“视频走哪里”）推过来，加密帧流按它挑域名 ----------
@@ -48,6 +51,7 @@ const cdnBad = new Map();   // 域名 -> 冷却到期时间
 // 角标上的域名也一起没了。所以往 CacheStorage 里存一份，新实例第一次发 blob 请求前读回来。
 // 页面通过 tg_cdn 推过来的配置永远优先：只要页面推过（cdnBooted = true），绝不用旧缓存覆盖。
 const CDN_CACHE = 'tgweb-cdn-v1';
+const CDN_STATE_TTL = 24 * 60 * 60 * 1000;  // 持久化的 CDN 配置（含票据 pt）只留 24 小时，过期作废，不长期落盘
 const CDN_STATE_KEY = '/_tgweb_cdn_state';
 let cdnBooted = false;      // 内存里的 cdnState 可不可信（页面推过 / 已经读过缓存）
 let cdnBooting = null;      // 正在读缓存的那一次（并发进来共用，不重复读）
@@ -59,7 +63,7 @@ function cdnStateDefault() { return { pxs: 'off', cdns: [], pt: '' }; }
 function saveCdnState() {
   try {
     if (typeof caches === 'undefined' || !caches || typeof caches.open !== 'function' || typeof Response !== 'function') return Promise.resolve();
-    const snap = JSON.stringify({ pxs: cdnState.pxs, cdns: cdnState.cdns, pt: cdnState.pt });
+    const snap = JSON.stringify({ pxs: cdnState.pxs, cdns: cdnState.cdns, pt: cdnState.pt, at: nowMs() });
     cdnPersist = caches.open(CDN_CACHE).then(function (c) {
       return c.put(CDN_STATE_KEY, new Response(snap, { headers: { 'Content-Type': 'application/json' } }));
     }).catch(function () { /* 无痕 / 配额满：内存里还有，不影响这次播放 */ });
@@ -87,7 +91,9 @@ function ensureCdnState() {
         const r = await c.match(CDN_STATE_KEY);
         if (r && !cdnBooted) {
           const d = await r.json();
-          if (d && !cdnBooted) {
+          // 票据过期（或老版本没写时间戳）：整份作废并删掉，别拿旧票据去走 CDN
+          if (d && !(d.at && nowMs() - d.at < CDN_STATE_TTL)) { try { await c.delete(CDN_STATE_KEY); } catch (e) { /* 忽略 */ } }
+          else if (d && !cdnBooted) {
             cdnState = {
               pxs: String(d.pxs || 'off'),
               cdns: Array.isArray(d.cdns) ? d.cdns.filter(function (x) { return x && x.url; }) : [],
@@ -274,7 +280,9 @@ async function getKeys(opts) {
   }
   const base = o.base !== undefined ? o.base : BASE;
   const doFetch = o.fetchImpl || defaultFetch;
-  keyPending = (async () => {
+  const gen = cacheGen;
+  const seq = ++keySeq;
+  const pending = (async () => {
     const r = await doFetch(base + '/api/blob-key', {
       method: 'POST', credentials: 'same-origin', cache: 'no-store',
       headers: { 'Content-Type': 'application/json' }, body: '{}'
@@ -287,16 +295,19 @@ async function getKeys(opts) {
     const d = await r.json();
     const raw = b64ToBytes(d.k);
     const key = await crypto.subtle.importKey('raw', raw, { name: 'AES-CTR' }, false, ['decrypt']);
-    keyCache = {
+    if (gen !== cacheGen) { const e = new Error('已退出登录'); e.code = 'auth'; throw e; }
+    const out = {
       at: nowMs(), kid: d.kid, key: key,
       frame: d.f || DEFAULT_FRAME, cap: d.cap || DEFAULT_CAP
     };
-    return keyCache;
+    if (seq === keySeq) keyCache = out;   // 后发的 force 已经在路上时，这次的旧结果不许覆盖
+    return out;
   })();
+  keyPending = pending;
   try {
-    return await keyPending;
+    return await pending;
   } finally {
-    keyPending = null;
+    if (keyPending === pending) keyPending = null;   // 别把后一次 force 的 pending 误清掉
   }
 }
 
@@ -306,6 +317,7 @@ async function getMeta(opts) {
   const o = opts || {};
   const base = o.base !== undefined ? o.base : BASE;
   const doFetch = o.fetchImpl || defaultFetch;
+  const gen = cacheGen;
   const cacheKey = o.channel + ':' + o.msg + ':' + (o.username || '') + ':' + (o.q || 0);
   const hit = metaCache.get(cacheKey);
   if (!o.noCache && hit && nowMs() - hit.at < META_TTL) return hit;
@@ -357,6 +369,7 @@ async function getMeta(opts) {
     at: nowMs(), size: meta.s, mime: meta.t || 'video/mp4',
     frame: meta.f || keys.frame, cap: keys.cap
   };
+  if (gen !== cacheGen) { const e = new Error('已退出登录'); e.code = 'auth'; throw e; }
   if (metaCache.size > 50) metaCache.clear();
   metaCache.set(cacheKey, out);
   notifyProgress(true);   // 元数据到了：告诉页面“还在动”，把起播超时重新算
@@ -371,11 +384,28 @@ async function getMeta(opts) {
 // SW 被系统回收 / 退出登录时缓存一起没了。
 const PREFETCH = 2;                         // 同时在下载的段数（每段服务端仍 ≤ cap）
 const FRAME_CACHE_MAX = 128 * 1024 * 1024;  // 内存帧缓存上限
-const frameCache = new Map();               // "c:m:u:q:帧号" -> Uint8Array（整帧明文），Map 顺序即 LRU 顺序
+const frameCache = new Map();               // "c:m:u:q:总大小:帧号" -> Uint8Array（整帧明文），Map 顺序即 LRU 顺序
 let frameCacheBytes = 0;
+const frameInflight = new Map();            // 帧键 -> {promise, resolve, reject}：同一帧只下一次，后到者等它
 
 function fcKey(ctx, idx) {
-  return ctx.channel + ':' + ctx.msg + ':' + (ctx.username || '') + ':' + (ctx.q || '') + ':' + idx;
+  // 键里带文件总大小：消息被编辑换了视频文件（大小变了）就不会命中旧帧混播
+  return ctx.channel + ':' + ctx.msg + ':' + (ctx.username || '') + ':' + (ctx.q || '') + ':' + (ctx.total || 0) + ':' + idx;
+}
+function frameDefer(k) {
+  let d = frameInflight.get(k);
+  if (d) return d;
+  d = {};
+  d.promise = new Promise(function (res, rej) { d.resolve = res; d.reject = rej; });
+  d.promise.catch(function () { /* 没人等的时候别变成未处理 rejection */ });
+  frameInflight.set(k, d);
+  return d;
+}
+function frameSettle(k, data, err) {
+  const d = frameInflight.get(k);
+  if (!d) return;
+  frameInflight.delete(k);
+  if (err) d.reject(err); else d.resolve(data);
 }
 function fcGet(k) {
   const v = frameCache.get(k);
@@ -393,13 +423,15 @@ function fcPut(k, v) {
     frameCacheBytes -= first[1].length;
   }
 }
-function fcClear() { frameCache.clear(); frameCacheBytes = 0; }
+function fcClear() { frameCache.clear(); frameCacheBytes = 0; frameInflight.clear(); }
 
 // 在后台下载一段（帧号 fs..fe，整帧对齐），解出一帧就放进 seg.frames 并叫醒等着的消费者。
 // 每段用自己的 ctx 副本：两段同时在下时 lastBase（auto 拉黑用）不会互相覆盖。
 // 中途断了原位补一次（规则同以前：abort/auth/nf 不补；只有 auto 才拉黑断掉的域名）。
 function startSegment(ctx, state, fs, fe, F, fileEnd) {
+  const gen = cacheGen;
   const seg = { fs: fs, fe: fe, frames: [], done: false, err: null, waiters: [] };
+  for (let i = fs; i <= fe; i++) frameDefer(fcKey(ctx, i));   // 先占位：别的请求要同一帧就等这里，不重复下
   const wake = function () { const w = seg.waiters; seg.waiters = []; for (const f of w) f(); };
   const sctx = Object.assign({}, ctx);
   (async function () {
@@ -412,8 +444,9 @@ function startSegment(ctx, state, fs, fe, F, fileEnd) {
         for await (const chunk of segmentPlaintext(sctx, state, s, e)) {
           const idx = fs + seg.frames.length;
           seg.frames.push(chunk);
-          // 只缓存完整的帧（或文件真正的最后一帧），半帧不进缓存
-          if (chunk.length === F || (ctx.total > 0 && idx * F + chunk.length === ctx.total)) fcPut(fcKey(ctx, idx), chunk);
+          // 只缓存完整的帧（或文件真正的最后一帧），半帧不进缓存；退出登录后（gen 变了）不许回填
+          if (gen === cacheGen && (chunk.length === F || (ctx.total > 0 && idx * F + chunk.length === ctx.total))) fcPut(fcKey(ctx, idx), chunk);
+          frameSettle(fcKey(ctx, idx), chunk, null);
           wake();
         }
         break;
@@ -428,7 +461,12 @@ function startSegment(ctx, state, fs, fe, F, fileEnd) {
         if (st && st.pxs === 'auto' && cdnList(st).length > 1) cdnBad.set(sctx.lastBase || '', nowMs() + CDN_COOLDOWN);
       }
     }
-  })().catch(function (e) { if (!seg.err) seg.err = e; }).then(function () { seg.done = true; wake(); });
+  })().catch(function (e) { if (!seg.err) seg.err = e; }).then(function () {
+    seg.done = true;
+    // 没下到的帧把等着的人叫醒报错（他们会自己补下），别让 promise 永远挂着
+    for (let i = fs + seg.frames.length; i <= fe; i++) frameSettle(fcKey(ctx, i), null, seg.err || new Error('加密帧流提前结束'));
+    wake();
+  });
   return seg;
 }
 
@@ -446,10 +484,12 @@ async function* framePlaintext(ctx) {
   for (let f = f0; f <= f1; ) {
     const hit = fcGet(fcKey(ctx, f));
     if (hit) { plan.push({ idx: f, data: hit }); f++; continue; }
+    const infl = frameInflight.get(fcKey(ctx, f));
+    if (infl) { plan.push({ idx: f, wait: infl.promise }); f++; continue; }   // 别的请求正在下这一帧，等它，不重复下
     const size = f === f0 ? Math.min(FIRST_SEG, CAP) : CAP;
     const maxN = Math.max(1, Math.floor(size / F));
     let fe = f;
-    while (fe + 1 <= f1 && fe + 1 - f < maxN && !frameCache.has(fcKey(ctx, fe + 1))) fe++;
+    while (fe + 1 <= f1 && fe + 1 - f < maxN && !frameCache.has(fcKey(ctx, fe + 1)) && !frameInflight.has(fcKey(ctx, fe + 1))) fe++;
     plan.push({ seg: true, fs: f, fe: fe, task: null });
     f = fe + 1;
   }
@@ -471,7 +511,21 @@ async function* framePlaintext(ctx) {
   let segPos = 0;
   startUpTo(1);   // 先只开第一段：起播时别让预取和第一段抢带宽
   for (const it of plan) {
-    if (!it.seg) { yield trim(it.data, it.idx); continue; }
+    if (!it.seg) {
+      if (it.wait) {
+        try { yield trim(await it.wait, it.idx); continue; }
+        catch (e) {
+          if (ctx.signal && ctx.signal.aborted) throw abortError();
+          // 等的那次失败了：这一帧自己补下（单帧一段，startSegment 里还有一次原位重试）
+          const t = startSegment(ctx, state, it.idx, it.idx, F, fileEnd);
+          while (!t.frames.length && !t.done) await new Promise(function (r) { t.waiters.push(r); });
+          if (!t.frames.length) throw t.err || new Error('加密帧流提前结束');
+          yield trim(t.frames[0], it.idx);
+          continue;
+        }
+      }
+      yield trim(it.data, it.idx); continue;
+    }
     const t = it.task;
     let k = 0;
     for (;;) {
@@ -530,7 +584,25 @@ async function* segmentPlaintext(ctx, state, start, end) {
     let r = null;
     let err = null;
     try {
-      r = await ctx.fetchImpl(cdnUrl(ctx, base, '/api/blob'), cdnInit(ctx, base, body));
+      // 连接超时：域名挂住不报错也不返回时，30 秒掐掉按 net 走换域名/重试，别一直转圈
+      const init = cdnInit(ctx, base, body);
+      let timer = null, ctrl = null;
+      if (typeof AbortController === 'function') {
+        ctrl = new AbortController();
+        if (ctx.signal) {
+          if (ctx.signal.aborted) throw abortError();
+          ctx.signal.addEventListener('abort', function () { try { ctrl.abort(); } catch (e) { /* 忽略 */ } }, { once: true });
+        }
+        timer = setTimeout(function () { try { ctrl.abort(); } catch (e) { /* 忽略 */ } }, BLOB_TIMEOUT_MS);
+        init.signal = ctrl.signal;
+      }
+      try {
+        r = await ctx.fetchImpl(cdnUrl(ctx, base, '/api/blob'), init);
+      } finally {
+        if (timer) clearTimeout(timer);
+        // 响应头到了就把超时控制器摘掉：读流阶段用 ctx.signal + stall 看门狗管，别误掐正常下载
+        if (ctrl && ctx.signal) { /* ctx.signal 已通过上面的监听转发，保留即可 */ }
+      }
     } catch (e) {
       if (ctx.signal && ctx.signal.aborted) throw abortError();
       err = new Error('blob 请求失败：' + String((e && e.message) || e));
@@ -558,6 +630,11 @@ async function* segmentPlaintext(ctx, state, start, end) {
         err.code = hst === 'auth' ? 'auth' : 'nf';
         // 会话没登录 / 视频不存在：换域名也一样，不用白跑
         if (hst === 'auth' || hst === 'nf') throw err;
+      } else if (!r.headers.get('X-Blob-N') || b64ToBytes(r.headers.get('X-Blob-N')).length !== 8) {
+        // 缺 nonce 绝不能拿全零凑：同密钥+同 nonce 会复用 keystream。按坏响应处理，走换域名/重试
+        try { await r.body.cancel(); } catch (e) { /* 忽略 */ }
+        err = new Error('blob 缺 X-Blob-N');
+        err.code = 'http';
       } else {
         resp = r;
       }
@@ -582,8 +659,7 @@ async function* segmentPlaintext(ctx, state, start, end) {
   const keys = state.keys;
   const F = keys.frame || DEFAULT_FRAME;
   // 本次响应的 nonce（服务端每次随机给一个，跟着响应头走）：AES-CTR 绝对不能复用 keystream
-  const nHeader = resp.headers.get('X-Blob-N');
-  const nonce = nHeader ? b64ToBytes(nHeader) : new Uint8Array(8);
+  const nonce = b64ToBytes(resp.headers.get('X-Blob-N'));   // 上面已校验存在且 8 字节
   const frame0 = Math.floor(start / F);
   let pos = frame0 * F;                       // 当前帧在文件里的明文起点（16 的倍数）
   let skip = start - pos;                     // 第一帧前面要裁掉的字节（起点没有 16 对齐时 > 0）
@@ -596,9 +672,21 @@ async function* segmentPlaintext(ctx, state, start, end) {
       if (aborted()) throw abortError();
       let r;
       try {
-        r = await reader.read();
+        // stall 看门狗：30 秒没字节就掐掉，按断流走原位重试/换域名，别挂死转圈
+        let stallTimer = null;
+        try {
+          r = await Promise.race([
+            reader.read(),
+            new Promise(function (_, rej) {
+              stallTimer = setTimeout(function () {
+                const e = new Error('加密帧流超时无数据'); e.code = 'net'; rej(e);
+              }, BLOB_TIMEOUT_MS);
+            })
+          ]);
+        } finally { if (stallTimer) clearTimeout(stallTimer); }
       } catch (e) {
         if (aborted()) throw abortError();
+        if (e && e.code === 'net') { try { await reader.cancel(); } catch (e2) { /* 忽略 */ } }
         throw e;
       }
       if (r.done) throw new Error('加密帧流提前结束');
@@ -706,6 +794,8 @@ async function buildMediaResponse(opts) {
 }
 
 function resetCaches() {
+  cacheGen++;          // 在飞的 getKeys/getMeta/分段下载完成后发现代次变了，不许把旧缓存写回来
+  keySeq++;
   keyCache = null;
   keyPending = null;
   metaCache.clear();

@@ -1,4 +1,7 @@
 .env
-data/*.session
+# data 里是 session 和它的备份（tg.session.bak-*），整个目录都不进 git，只留 .gitkeep
+data/*
+!data/.gitkeep
 __pycache__/
 *.pyc
+.prev-code/
