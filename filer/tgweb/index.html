@@ -445,7 +445,6 @@ function chatBadges(c){
   if (c.verified) out += ' <span title="已认证">✓</span>';
   if (c.scam) out += ' <span style="color:#ff6b6b">⚠ 诈骗标记</span>';
   if (c.fake) out += ' <span style="color:#ff6b6b">⚠ 仿冒标记</span>';
-  if (c.restricted) out += ' <span style="color:#ffcf6b">受限</span>';
   if (c.participants_count) out += ' <span class="muted">' + fmtCount(c.participants_count) + ' 人</span>';
   if (c.forum) out += ' <span class="muted">话题群</span>';
   return out;
