@@ -72,7 +72,12 @@ button.on{background:#e50914;border-color:#e50914}
 #epnow button{padding:6px 12px;white-space:nowrap}#epnow button:disabled{opacity:.35}
 #cb button{background:none;border:0;color:#fff;font-size:20px;width:36px;height:36px;padding:0;flex:none}
 #cb span{flex:none;font-variant-numeric:tabular-nums;min-width:38px;text-align:center}
-#cr{flex:1;min-width:0;height:28px;accent-color:#e50914;margin:0}
+#cr{flex:1;min-width:0;height:28px;margin:0;-webkit-appearance:none;appearance:none;background:transparent}
+#cr::-webkit-slider-runnable-track{height:6px;border-radius:3px;background:var(--trk,#ffffff33)}
+#cr::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:#e50914;margin-top:-5px;border:0}
+#cr::-moz-range-track{height:6px;border-radius:3px;background:#ffffff33}
+#cr::-moz-range-progress{height:6px;border-radius:3px;background:#e50914}
+#cr::-moz-range-thumb{width:16px;height:16px;border-radius:50%;background:#e50914;border:0}
 #box:not(:fullscreen) #ov,#box:not(:fullscreen) #selp{display:none!important}
 #box.ui #ov{opacity:1}#box.ui #ov button{pointer-events:auto}
 #ov button{background:#0009;border:0;border-radius:50%;width:42px;height:42px;font-size:18px;padding:0}
@@ -916,7 +921,7 @@ function load(u,t0,px,kind,xs){
     ADCUT={n:0,s:0};const AL=adLoader();
     // startPosition：续播直接从进度处下分片，不先下 0 秒的再跳；backBufferLength 封顶回看缓冲不挤前向；
     // capLevelToPlayerSize：手机小屏不拉超屏码率；超时调短让坏源早暴露给换路逻辑
-    hls=new Hls({loader:AL,pLoader:AL,maxBufferLength:bufLen(),maxMaxBufferLength:Math.max(900,bufLen()*2),maxBufferSize:bufSize(),
+    hls=new Hls({loader:AL,pLoader:AL,maxBufferLength:bufLen(),maxMaxBufferLength:bufLen(),maxBufferSize:bufSize(),
       backBufferLength:180,startPosition:t0>5?t0:-1,startFragPrefetch:true,startLevel:-1,capLevelToPlayerSize:true,
       abrEwmaDefaultEstimate:+LS.bw||1500000,manifestLoadingTimeOut:8000,manifestLoadingMaxRetry:1,
       levelLoadingTimeOut:8000,fragLoadingTimeOut:15000,fragLoadingMaxRetry:2,fragLoadingRetryDelay:500});const h=hls;
@@ -955,9 +960,15 @@ const fmtT=x=>{if(isNaN(x)||x===Infinity)return'LIVE';const h=Math.floor(x/3600)
 $('#ov').onclick=e=>e.stopPropagation();
 // 自己的控制条：点画面就出来，暂停时一直显示，拖动时不隐藏
 (()=>{const cr=$('#cr'),liveV=()=>V.duration===Infinity||isNaN(V.duration);
+  const paint=()=>{  // 进度条：红=已播，灰=已缓存，白透=还没下
+    if(liveV()||!V.duration){cr.style.setProperty('--trk','#ffffff33');return}
+    const pc=x=>Math.max(0,Math.min(100,x/V.duration*100)),cur=pc(V.currentTime||0),stops=['#ffffff33 0'];
+    try{const b=V.buffered;for(let i=0;i<b.length;i++){stops.push(`#ffffff33 ${pc(b.start(i))}%`,`#bdbdbd ${pc(b.start(i))}%`,`#bdbdbd ${pc(b.end(i))}%`,`#ffffff33 ${pc(b.end(i))}%`)}}catch(e){}
+    stops.push('#ffffff33 100%');
+    cr.style.setProperty('--trk',`linear-gradient(90deg,#e50914 0,#e50914 ${cur}%,transparent ${cur}%),linear-gradient(90deg,${stops.join(',')})`)};
   const upd=()=>{$('#cpp').textContent=V.paused?'▶':'⏸';$('#cd').textContent=liveV()?'LIVE':fmtT(V.duration);cr.disabled=liveV();
-    if(!CRD){$('#ct').textContent=fmtT(V.currentTime||0);cr.value=liveV()||!V.duration?0:Math.round(V.currentTime/V.duration*1000)}};
-  ['timeupdate','durationchange','loadedmetadata','play','pause','emptied'].forEach(x=>V.addEventListener(x,upd));
+    if(!CRD){$('#ct').textContent=fmtT(V.currentTime||0);cr.value=liveV()||!V.duration?0:Math.round(V.currentTime/V.duration*1000)}paint()};
+  ['timeupdate','durationchange','loadedmetadata','play','pause','emptied','progress'].forEach(x=>V.addEventListener(x,upd));
   V.addEventListener('pause',()=>{if(V.currentSrc)showOv()});
   $('#cpp').onclick=e=>{e.stopPropagation();if(V.paused)V.play().catch(()=>{});else V.pause();showOv()};
   $('#cb').onclick=e=>e.stopPropagation();
@@ -1011,19 +1022,20 @@ function playUiReset(){try{GESTRESET()}catch(e){}noticeOff()}  // 顺手把滑�
 })();
 addEventListener('blur',playUiReset);  // 切后台/锁屏：提示框和手势状态一并收掉
 document.addEventListener('visibilitychange',()=>{if(document.hidden)playUiReset()});
-// ---------- 缓冲设置（m3u8 有效；mp4 由浏览器自己缓冲） ----------
+// ---------- 缓冲设置（m3u8 按秒数；mp4 走代理时服务器整部缓存） ----------
 const BUFS=[[60,'1 分钟'],[120,'2 分钟'],[300,'5 分钟（默认）'],[600,'10 分钟'],[900,'15 分钟']];
 const bufLen=()=>LS.bufSet?+LS.buf||300:300;  // 默认 5 分钟；面板里手动选过才按选的（旧默认值不算数）
-const bufSize=()=>Math.min(400,Math.max(120,bufLen()))*1e6;  // 缓冲上限 400MB，不怕流量
+const bufSize=()=>Math.max(120,bufLen()*1.6)*1e6;  // 上限按设置秒数放宽（约 12Mbps），不让容量卡住时长
+const bufCookie=()=>{document.cookie='buf='+bufLen()+';path=/;max-age=31536000'};bufCookie();  // 服务端预取也按这个秒数暖
 function bufPanel(){const p=$('#bufset'),b=bufLen();
   p.innerHTML='<div class="srow"><b style="flex:1">预先缓冲多长时间</b></div><div class="srow" style="flex-wrap:wrap">'+
     BUFS.map(([v,t])=>`<button data-b="${v}" class="${v===b?'on':''}">${t}</button>`).join('')+
-    '</div><div class="st">缓冲越长越不容易卡，但更费流量和内存。只对 m3u8 有效，mp4 由浏览器自己决定。</div>'+
+    '</div><div class="st">缓冲越长越不容易卡，但更费流量和内存。m3u8 按设置的时间缓冲；mp4 走代理/加密时服务器后台整部缓存，拖动直接给，直连时由浏览器决定。</div>'+
     `<div class="srow" style="margin-top:8px"><b style="flex:1">去广告</b><button id="bnoad" class="${adOn()?'on':''}">${adOn()?'已开启':'已关闭'}</button></div><div class="st">去掉采集站插在视频里的广告段。个别站正片被误删（跳集、少一段）时关掉。烧在画面里的水印去不掉。</div>`}
 $('#bbuf').onclick=()=>{const p=$('#bufset');if(p.style.display==='none'){bufPanel();p.style.display='block'}else p.style.display='none'};
 $('#bufset').onclick=e=>{if(e.target.id==='bnoad'){LS.noad=adOn()?'0':'1';bufPanel();setSt(adOn()?'去广告已开启，重新加载本集…':'去广告已关闭，重新加载本集…');if(st.vod)play(st.from,st.ep,V.currentTime);return}
   const b=e.target.closest('button[data-b]');if(!b)return;LS.buf=b.dataset.b;LS.bufSet='1';
-  if(hls){hls.config.maxBufferLength=bufLen();hls.config.maxMaxBufferLength=Math.max(900,bufLen()*2);hls.config.maxBufferSize=bufSize()}
+  bufCookie();if(hls){hls.config.maxBufferLength=bufLen();hls.config.maxMaxBufferLength=bufLen();hls.config.maxBufferSize=bufSize()}
   bufPanel();setSt('缓冲已设为 '+b.textContent)};
 setInterval(()=>{if(st.vod&&!V.paused)saveHist()},10000);
 V.addEventListener('pause',()=>saveHist());
