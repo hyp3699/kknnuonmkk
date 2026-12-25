@@ -12,4 +12,4 @@ COPY app.py index.html sw.js ./
 RUN groupadd -g 10001 tgweb && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin tgweb \
     && mkdir -p data && chown -R tgweb:tgweb /app
 EXPOSE 9393
-ENTRYPOINT ["/bin/sh", "-c", "chown -R 10001:10001 /app/data 2>/dev/null; exec setpriv --reuid=10001 --regid=10001 --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs uvicorn app:app --host 0.0.0.0 --port 9393"]
+ENTRYPOINT ["/bin/sh", "-c", "chown -R 10001:10001 /app/data 2>/dev/null; exec setpriv --reuid=10001 --regid=10001 --clear-groups --no-new-privs uvicorn app:app --host 0.0.0.0 --port 9393"]
