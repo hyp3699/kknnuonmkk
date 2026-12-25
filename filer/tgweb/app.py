@@ -128,6 +128,8 @@ def _tg_record_failure(ip):
 
 def _tg_clear(ip):
     _tg_attempts.pop(ip, None)
+    # 登录成功后发码计数也清：不清的话成功登录的人 10 分钟内再登录会被旧计数误限
+    globals().get("_tg_send_attempts", {}).pop(ip, None)
 _client_lock = asyncio.Lock()
 _entity_lock = asyncio.Lock()
 
@@ -381,7 +383,7 @@ def _tg_error(e, kind=None):
         return 403, "你已被这个频道/群组封禁，不能发言"
     if "USER_NOT_PARTICIPANT" in up or "USERNOTPARTICIPANT" in uname:
         return 403, "你还没加入，先点加入再发言"
-    if "CHAT_RESTRICTED" in up or "USER_RESTRICTED" in up or "CHATRESTRICTED" in uname:
+    if "CHAT_RESTRICTED" in up or "USER_RESTRICTED" in up or "CHATRESTRICTED" in uname or "USERRESTRICTED" in uname:
         return 403, "你的账号被限制，暂时不能发言"
     if "MESSAGE_TOO_LONG" in up or "MESSAGETOOLONG" in uname:
         return 400, "消息太长了，最多 4096 字"
@@ -399,7 +401,7 @@ def _tg_error(e, kind=None):
         return 403, "需要管理员权限才能这样做"
     if "CHANNEL_PRIVATE" in up or "CHANNELPRIVATE" in uname:
         return 403, "这个频道/群组是私密的或无法访问，可能需要先加入"
-    if "MSG_ID_INVALID" in up or "MESSAGE_ID_INVALID" in up:
+    if "MSG_ID_INVALID" in up or "MESSAGE_ID_INVALID" in up or "MSGIDINVALID" in uname:
         return 404, "这条消息不存在或已删除"
     return 400, f"请求失败：{msg[:200]}" if msg else "请求失败"
 
@@ -496,8 +498,12 @@ class PasswordIn(BaseModel):
     password: str
 
 
+_known_logged_in = None  # 最近一次确认的登录状态：FloodWait 时别误报未登录把人踢回登录页
+
+
 @app.get("/api/status")
 async def status(request: Request):
+    global _known_logged_in
     check_web_auth(request)
     # enc 告诉前端：加密流开关、帧大小、单次上限。前端据此决定 <video> 走 /media/ 还是 /stream。
     enc = {"mode": ENC_MODE, "frame": ENC_FRAME, "cap": ENC_CAP}
@@ -506,12 +512,21 @@ async def status(request: Request):
     try:
         client = await get_client()
         logged_in = await client.is_user_authorized()
+        _known_logged_in = bool(logged_in)
         me = None
         if logged_in:
-            u = await client.get_me()
-            me = {"id": u.id, "name": (u.first_name or "") + (" " + u.last_name if u.last_name else ""),
-                  "username": u.username}
+            try:
+                u = await client.get_me()
+                me = {"id": u.id, "name": (u.first_name or "") + (" " + u.last_name if u.last_name else ""),
+                      "username": u.username}
+            except FloodWaitError:
+                pass  # 已确认登录，只是取资料被限流：照常报已登录，别踢回登录页
         return {"configured": True, "logged_in": logged_in, "me": me, "enc": enc}
+    except FloodWaitError:
+        # 限流不等于未登录：按最近一次确认的状态报，从没确认过也先按已登录报并提示稍后，
+        # 真未登录时后续接口会 401，前端再走登录流程，不会把已登录的人误踢出去
+        return {"configured": True, "logged_in": True if _known_logged_in is None else _known_logged_in,
+                "error": "请求太频繁，请稍后再试", "enc": enc}
     except Exception as e:
         return {"configured": True, "logged_in": False, "error": "连接 Telegram 失败，请稍后再试", "enc": enc}
 
@@ -575,6 +590,7 @@ async def login_code(request: Request, body: CodeIn):
         # 验证码已通过，手机号和哈希用完就删
         _clear_login_state(request)
         _tg_clear(ip)
+        globals()["_known_logged_in"] = True
         return {"ok": True, "logged_in": True}
 
 
@@ -603,6 +619,7 @@ async def login_password(request: Request, body: PasswordIn):
             pw = ""
         _clear_login_state(request)
         _tg_clear(ip)
+        globals()["_known_logged_in"] = True
         return {"ok": True, "logged_in": True}
 
 
@@ -661,6 +678,7 @@ async def logout(request: Request, body: LogoutIn):
     # 退出后把上一个账号的全部缓存清掉：不清的话换账号登录，消息/实体/分块缓存
     # 还命中旧账号的，等于新账号能看到旧账号私密频道内容。收藏是用户自己存的链接，不清。
     _clear_all_caches()
+    globals()["_known_logged_in"] = False
     return {"ok": True}
 
 
@@ -787,9 +805,26 @@ def _mark_recently_joined(entity):
             _recently_joined_time.pop(k, None)
 
 
+def _rights_fp(rights):
+    if rights is None:
+        return None
+    until = getattr(rights, "until_date", None)
+    return (bool(getattr(rights, "send_messages", False)), bool(getattr(rights, "send_plain", False)),
+            bool(getattr(rights, "post_messages", False)),
+            until.isoformat() if hasattr(until, "isoformat") else until)
+
+
 def _entity_fingerprint(entity):
+    # 指纹带权限字段：被禁言/解禁、变管理员、默认权限变化时必须刷新缓存，
+    # 不然 can_send 拿旧实体算，输入框该藏不藏/不该藏乱藏，最长错 30 分钟
     return (getattr(entity, "left", None), getattr(entity, "username", None),
-            getattr(entity, "title", None), getattr(entity, "first_name", None))
+            getattr(entity, "title", None), getattr(entity, "first_name", None),
+            bool(getattr(entity, "creator", False)), bool(getattr(entity, "deactivated", False)),
+            bool(getattr(entity, "megagroup", False)), bool(getattr(entity, "broadcast", False)),
+            bool(getattr(entity, "min", False)), getattr(entity, "blocked", None),
+            _rights_fp(getattr(entity, "admin_rights", None)),
+            _rights_fp(getattr(entity, "banned_rights", None)),
+            _rights_fp(getattr(entity, "default_banned_rights", None)))
 
 
 def _cache_entity(entity):
@@ -802,7 +837,7 @@ def _cache_entity(entity):
         # 状态（left/用户名/标题）没变就不刷新 TTL：对话列表每 15 秒就把全部实体
         # 重新缓存一遍，无条件刷新的话实体永不过期，退群/改名后 left 永远是旧的，
         # 加入按钮判断随之失真。状态变了才更新并重新计时。
-        if old is None or _entity_fingerprint(old) != _entity_fingerprint(entity):
+        if old is None or _entity_fingerprint(old) != _entity_fingerprint(entity) or (getattr(old, 'min', False) and not getattr(entity, 'min', False)):
             if len(_entity_cache) >= _ENTITY_MAX and key not in _entity_cache:
                 oldest = sorted(_entity_cache_time.items(), key=lambda kv: kv[1])[:500]
                 for k, _ in oldest:
@@ -863,20 +898,45 @@ def _chat_info(entity):
     is_admin = bool(creator or admin_rights)
     deactivated = bool(getattr(entity, "deactivated", False))
     left = bool(getattr(entity, "left", False))
-    if isinstance(entity, Channel) and not getattr(entity, "megagroup", False):
-        # 广播频道：只有创建者/有发帖权限的管理员能发
-        can_send = bool(not left and (creator or (admin_rights and getattr(admin_rights, "post_messages", False))))
+    # blocked：普通 User 实体不带这个字段（在 UserFull 里），拿得到才给真值，
+    # 拿不到给 None，前端据此显示解除拉黑；发消息撞 USER_IS_BLOCKED 时也会提示
+    blocked = getattr(entity, "blocked", None)
+    blocked = bool(blocked) if blocked is not None else None
+
+    def _banned_now(rights):
+        # 禁言是否还生效：until_date 过了就是已解禁，旧实体上的 send_messages 不能再算数；
+        # send_plain 是“禁止发纯文字”，同样挡住输入框
+        if not rights or not (getattr(rights, "send_messages", False) or getattr(rights, "send_plain", False)):
+            return False
+        until = getattr(rights, "until_date", None)
+        if until is not None:
+            try:
+                ts = until.timestamp() if hasattr(until, "timestamp") else float(until)
+                if ts and ts <= time.time():
+                    return False
+            except Exception:
+                pass
+        return True
+
+    # min 实体是残缺版（搜索/转发里常见），admin_rights/banned_rights 可能缺失：
+    # 拿它算 can_send 会把管理员误判成不能发、把输入框藏掉。残缺时不藏，发送时真报错再提示
+    is_min = bool(getattr(entity, "min", False))
+    if isinstance(entity, Channel) and (getattr(entity, "broadcast", False) or not getattr(entity, "megagroup", False)):
+        # 广播频道（含 gigagroup：broadcast+megagroup 都是真，只有管理员能发）
+        can_send = bool(not left and (is_min or creator
+                        or (admin_rights and getattr(admin_rights, "post_messages", False))))
     elif isinstance(entity, Channel):
-        # 超级群：没加入/被禁言/群默认禁言（且不是管理员）时不能发
-        banned = getattr(entity, "banned_rights", None)
-        default_banned = getattr(entity, "default_banned_rights", None)
-        can_send = bool(not left and not deactivated
-                        and not (banned and getattr(banned, "send_messages", False))
-                        and not (default_banned and getattr(default_banned, "send_messages", False) and not is_admin))
+        # 超级群：没加入/被禁言（未过期）/群默认禁言（且不是管理员）时不能发
+        can_send = bool(not left and not deactivated and (is_min or (
+                        not _banned_now(getattr(entity, "banned_rights", None))
+                        and not (_banned_now(getattr(entity, "default_banned_rights", None)) and not is_admin))))
     elif isinstance(entity, Chat):
-        can_send = bool(not left and not deactivated)
+        # 基本群也有 default_banned_rights（全员禁言）和个人 banned_rights，原来没查
+        can_send = bool(not left and not deactivated and (is_min or (
+                        not _banned_now(getattr(entity, "banned_rights", None))
+                        and not (_banned_now(getattr(entity, "default_banned_rights", None)) and not is_admin))))
     else:
-        can_send = True  # 机器人/私聊
+        can_send = blocked is not True  # 机器人/私聊：明确拉黑了才藏输入框
     # restricted：Channel.restricted 是布尔，原因在 restriction_reason 列表里
     restricted = bool(getattr(entity, "restricted", False))
     restriction_text = None
@@ -893,7 +953,7 @@ def _chat_info(entity):
             "title": getattr(entity, "title", None) or getattr(entity, "first_name", ""),
             "username": getattr(entity, "username", None),
             "type": typ, "joined": joined,
-            "can_send": can_send, "is_admin": is_admin, "creator": creator,
+            "can_send": can_send, "is_admin": is_admin, "creator": creator, "blocked": blocked,
             "broadcast": bool(getattr(entity, "broadcast", False)),
             "megagroup": bool(getattr(entity, "megagroup", False)),
             "forum": bool(getattr(entity, "forum", False)),
@@ -905,6 +965,22 @@ def _chat_info(entity):
             "restricted": restricted, "restriction_text": restriction_text,
             "linked_id": linked_id, "linked": False,
             "slowmode_seconds": getattr(entity, "slowmode_seconds", None)}
+
+
+def _joined_info(entity):
+    # join 成功后的实体信息：left 还是加入前的旧值，先改掉再算 _chat_info，
+    # can_send 才会按“已加入”重算（原来只覆盖 joined，输入框还按未加入藏着）
+    if entity is None:
+        # 拿不到实体也给标记不给 null：前端别把成功误报成“等审批”
+        return {"joined": True, "id": None, "title": "", "username": None, "type": None, "can_send": True}
+    try:
+        entity.left = False
+    except Exception:
+        pass
+    _cache_entity(entity)
+    info = _chat_info(entity)
+    info["joined"] = True
+    return info
 
 
 @app.get("/api/search")
@@ -929,7 +1005,9 @@ async def search(request: Request, q: str):
 
     # 邀请链接粘进搜索框：搜是搜不到的，直接把链接原样标出来给前端走预览/加入流程，
     # 别再拿整条链接去全局搜索然后提示“私密订阅搜不到”。
-    if re.search(r"t\.me/(?:\+|joinchat/)", q) or q.startswith("+"):
+    _inv = re.search(r"t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)", q)
+    # 裸 + 开头只认像邀请码的：至少 16 位且不全是数字，不然 +86138… 手机号会被当邀请链接
+    if (_inv and len(_inv.group(1)) >= 8) or re.fullmatch(r"\+(?![0-9]+$)[A-Za-z0-9_-]{16,}", q):
         return {"results": [], "invite": q}
     # 1) 直接解析：t.me/jisou、https://t.me/jisou、jisou、@jisou 一律当成 @jisou
     invite = "/+" in q or "joinchat" in q
@@ -1036,21 +1114,20 @@ async def join(request: Request, body: JoinIn):
                 except Exception:
                     pass
                 if entity is not None:
-                    _cache_entity(entity)
                     _mark_recently_joined(entity)
-                    info = _chat_info(entity)
-                    info["joined"] = True
-                    return {"ok": True, "joined": info}
+                    return {"ok": True, "joined": _joined_info(entity)}
                 raise HTTPException(status_code=400, detail="你已经在这个频道/群组里了")
             code, detail = _tg_error(e)
             raise HTTPException(status_code=code, detail=detail)
-        entity = res.chats[0] if res.chats else None
+        # 新版 ImportChatInvite 返回 ChatInviteJoinResultOk(updates=...)，没有 .chats；
+        # 旧版 Updates 才有 .chats。两种都兜底，WebView 结果单独提示去 App 里完成验证
+        if "WebView" in type(res).__name__ or getattr(res, "url", None) and not getattr(res, "updates", None) and not getattr(res, "chats", None):
+            raise HTTPException(status_code=400, detail="这个邀请链接需要网页验证，请在 Telegram App 里打开链接加入")
+        chats = getattr(res, "chats", None) or getattr(getattr(res, "updates", None), "chats", None) or []
+        entity = chats[0] if chats else None
         _mark_recently_joined(entity)
         _invalidate_dialogs()
-        info = _chat_info(entity) if entity else None
-        if info is not None and isinstance(entity, (Channel, Chat)):
-            info["joined"] = True  # 实体上的 left 还是加入前的旧值，返回时覆盖
-        return {"ok": True, "joined": info}
+        return {"ok": True, "joined": _joined_info(entity)}
     # 数字 id：先在已加入对话里找，找不到再按 Peer 解析（失败给 400 明示，不抛 500）。
     # 同号实体（用户/频道/基本群 123 是三个）对话里可能同时存在：按类型优先
     # 频道 > 基本群 > 用户选，没退出的优先，别拿错对象。
@@ -1119,9 +1196,7 @@ async def join(request: Request, body: JoinIn):
             raise HTTPException(status_code=code, detail="启动机器人失败：" + str(detail))
         _mark_recently_joined(entity)
         _invalidate_dialogs()
-        info = _chat_info(entity)
-        info["joined"] = True
-        return {"ok": True, "joined": info}
+        return {"ok": True, "joined": _joined_info(entity)}
     # 已经在对话里且没退出的就是已经加入，直接当成功（之前这里对 Chat 类型直接报错，
     # 导致已在群组里的结果点加入也失败，用户就看到“频道不能加入”）。
     # 注意 left=True 的是预览过的公开频道：也在对话列表里，但根本没加入，
@@ -1130,10 +1205,7 @@ async def join(request: Request, body: JoinIn):
         if dialog.entity.id == entity.id and type(dialog.entity) is type(entity) \
                 and not getattr(dialog.entity, "left", False):
             _mark_recently_joined(entity)
-            info = _chat_info(entity)
-            if isinstance(entity, (Channel, Chat)):
-                info["joined"] = True
-            return {"ok": True, "joined": info}
+            return {"ok": True, "joined": _joined_info(entity)}
     if not isinstance(entity, Channel):
         raise HTTPException(status_code=400, detail="这不是频道，这是群组/用户，无法用加入频道的方式加入；群组请用邀请链接，点聊天可以直接进入")
     try:
@@ -1153,9 +1225,7 @@ async def join(request: Request, body: JoinIn):
         else:
             code, detail = _tg_error(e)
             raise HTTPException(status_code=code, detail=f"加入失败：{detail}")
-    info = _chat_info(entity)
-    info["joined"] = True  # 实体上的 left 还是加入前的旧值
-    return {"ok": True, "joined": info}
+    return {"ok": True, "joined": _joined_info(entity)}
 
 
 class InvitePreviewIn(BaseModel):
@@ -1184,7 +1254,7 @@ async def invite_preview(request: Request, body: InvitePreviewIn):
         info = _chat_info(chat)
         already = type(chk).__name__ == "ChatInviteAlready"
         if already:
-            info["joined"] = True
+            info = _joined_info(chat)
         return {"ok": True, "already": already, "joined": already,
                 "title": info["title"], "participants_count": info["participants_count"],
                 "request_needed": False, "type": info["type"], "chat": info}
@@ -1217,7 +1287,12 @@ async def unblock_user(request: Request, body: UnblockIn):
     except Exception as e:
         code, detail = _tg_error(e, "bot")
         raise HTTPException(status_code=code, detail=detail)
-    return {"ok": True}
+    try:
+        entity.blocked = False
+    except Exception:
+        pass
+    _cache_entity(entity)
+    return {"ok": True, "blocked": False, "can_send": True}
 
 
 @app.get("/api/bot-commands")
@@ -1250,6 +1325,19 @@ class ClearIn(BaseModel):
     revoke: bool = False
 
 
+def _drop_chat_media_caches(ekey):
+    # 退出/清空后失效这个会话的消息/缩略图/原图/起播头缓存：
+    # 不清的话退出私密频道后收藏里的视频、图片还能靠缓存看一阵
+    for k in list(globals().get("_msg_cache", {}).keys()):
+        if k[0] == ekey[0] and k[1] == ekey[1]:
+            _msg_cache.pop(k, None)
+    for cache_name in ("_thumb_cache", "_photo_cache", "_head_cache"):
+        cache = globals().get(cache_name)
+        drop = getattr(cache, "drop_matching", None)
+        if drop is not None:
+            drop(lambda k: isinstance(k, tuple) and len(k) >= 2 and k[0] == ekey[0] and k[1] == ekey[1])
+
+
 @app.post("/api/clear-history")
 async def clear_history(request: Request, body: ClearIn):
     # 清空消息（像 TG 客户端的“清空历史记录”）：只清记录，对话保留在列表里，不退出。
@@ -1258,14 +1346,21 @@ async def clear_history(request: Request, body: ClearIn):
     client = await require_login()
     entity = await _channel_entity(client, body.channel_id, body.username)
     revoke = bool(body.revoke) and isinstance(entity, User) and not getattr(entity, "bot", False)
+    done = False
     try:
         for _ in range(100):
             r = await client(DeleteHistoryRequest(peer=entity, max_id=0, just_clear=True, revoke=revoke))
             if not getattr(r, "offset", 0):
+                done = True
                 break
     except Exception as e:
         code, detail = _tg_error(e)
         raise HTTPException(status_code=code, detail=detail)
+    _drop_chat_media_caches(_entity_key(entity))
+    _invalidate_dialogs()
+    if not done:
+        # 100 轮还没清完（offset 一直非 0）：如实报没清完，别假成功
+        raise HTTPException(status_code=409, detail="消息太多还没清完，请再点一次清空继续")
     return {"ok": True}
 
 
@@ -1321,8 +1416,14 @@ async def favs_post(request: Request):
         items = [x for x in _fav_read() if isinstance(x, dict) and not (x.get("c") == c and x.get("m") == m)]
         if body.get("action") == "add":
             u = str(body.get("u") or "")[:64]
-            link = f"https://t.me/{u}/{m}" if u else f"https://t.me/c/{c}/{m}"
-            items.insert(0, {"c": c, "m": m, "u": u, "ct": str(body.get("ct") or "")[:120],
+            ty = str(body.get("ty") or body.get("type") or body.get("chat_type") or "")[:16]
+            if not ty:
+                # 前端没带类型时看实体缓存：基本群（Chat）没有 t.me/c 链接，拼了必挂
+                ent = globals().get("_cached_entity", lambda _i: None)(c)
+                if ent is not None and type(ent).__name__ == "Chat":
+                    ty = "chat"
+            link = f"https://t.me/{u}/{m}" if u else ("" if ty in ("chat", "basic", "group") else f"https://t.me/c/{c}/{m}")
+            items.insert(0, {"c": c, "m": m, "u": u, "ty": ty, "ct": str(body.get("ct") or "")[:120],
                              "t": str(body.get("t") or "")[:200], "l": link, "at": int(time.time())})
             items = items[:_FAV_MAX]
         _fav_write(items)
@@ -1358,11 +1459,12 @@ async def leave_channel(request: Request, body: LeaveIn):
         if _entity_key(ent) == ekey:
             _entity_cache_by_username.pop(uname, None)
             _entity_cache_by_username_time.pop(uname, None)
-    # 退出后清这个频道的消息缓存：不然退出私密频道后 30 分钟内收藏里的视频还能靠缓存播。
-    # _msg_cache 在文件后面定义，运行时查全局即可；key 是 (类型, peer_id, msg_id)。
-    for k in list(globals().get("_msg_cache", {}).keys()):
-        if k[0] == ekey[0] and k[1] == ekey[1]:
-            _msg_cache.pop(k, None)
+    # 退出后清这个会话的消息/缩略图/原图/起播头缓存：不然退出私密频道后
+    # 30 分钟内收藏里的视频还能靠缓存播、图片还能看
+    _drop_chat_media_caches(ekey)
+    _avatar = globals().get("_avatar_cache")
+    if _avatar is not None and getattr(_avatar, "drop_matching", None) is not None:
+        _avatar.drop_matching(lambda k: k == ekey)
     return {"ok": True, "deleted": info}
 
 
@@ -1455,12 +1557,14 @@ async def _channel_entity(client, channel_id: int, username=None):
 
     # 先查缓存：缩略图/视频/流式播放每次都先遍历 1000 个对话会慢还容易 FloodWait
     # 这里走带过期时间的 helper，不直接查字典，否则 30 分钟 TTL 等于没设。
-    _cached = _cached_entity(channel_id) or _by_username()
+    # 带 username 时先按 username 定类型：同号实体缓存优先级（频道>群>用户）不能把
+    # username 已确定的类型顶掉，不然发消息/退出会打错同号对象
+    _cached = _by_username() or _cached_entity(channel_id)
     if _cached is not None:
         return _cached
     async with _entity_lock:
         # 锁里再查一次：30 张缩略图并发时，第一个遍历完缓存后，后面的直接命中，不再重复遍历
-        _cached = _cached_entity(channel_id) or _by_username()
+        _cached = _by_username() or _cached_entity(channel_id)
         if _cached is not None:
             return _cached
         # 对话遍历比类型：同号用户/频道/基本群可能同时在列表里，只比 id 会拿错对象。
@@ -1595,6 +1699,11 @@ class _BytesLRU:
         self._data.clear()
         self._total = 0
 
+    def drop_matching(self, pred):
+        for k in list(self._data.keys()):
+            if pred(k):
+                self._total -= len(self._data.pop(k))
+
 
 # 缩略图/原图/头像并发去重：同一张图 30 个请求同时来只下一次，其余等同一份结果，
 # 不然一页图能把同一头像重复下几十遍，白撞 FloodWait。
@@ -1697,6 +1806,34 @@ async def videos(request: Request, channel_id: int, limit: int = 30, offset_id: 
 
 
 
+def _peer_kind(channel_id, username=None, msg=None, msg_id=None):
+    # 缓存 key 带实体类型：用户 123 和频道 123 的缩略图/原图/起播头不能串。
+    # 类型依次从消息 peer、消息缓存、username 实体缓存、id 实体缓存推断，都不知道给 "?"
+    peer = getattr(msg, "peer_id", None) if msg is not None else None
+    for attr, kind in (("channel_id", "c"), ("chat_id", "g"), ("user_id", "u")):
+        if getattr(peer, attr, None) is not None:
+            return kind
+    mid = msg_id if msg_id is not None else getattr(msg, "id", None)
+    if mid is not None:
+        for kind in ("c", "g", "u"):
+            if (kind, channel_id, mid) in _msg_cache:
+                return kind
+    uname = _normalize_username(username) if username else None
+    ent = None
+    if uname:
+        ent = _cached_entity_by_username(uname[1:].lower())
+        if ent is not None and ent.id != channel_id:
+            ent = None
+    if ent is None:
+        ent = _cached_entity(channel_id)
+    return _entity_key(ent)[0] if ent is not None else "?"
+
+
+def _media_key(channel_id, msg_id, username=None, msg=None, q=None):
+    key = (_peer_kind(channel_id, username, msg, msg_id), channel_id, msg_id)
+    return key + (q or 0,) if q is not None else key
+
+
 # ---------- 视频缩略图：取视频自带的最大缩略图，不下载正片 ----------
 _thumb_cache = _BytesLRU(20 * 1024 * 1024)
 
@@ -1714,7 +1851,7 @@ def _sniff_image_type(data: bytes) -> str:
 async def thumb(request: Request, channel_id: int, msg_id: int, username: str | None = None):
     check_web_auth(request)
     client = await require_login()
-    key = (channel_id, msg_id)
+    key = _media_key(channel_id, msg_id, username)
     data = _thumb_cache.get(key)
     if data is None:
         async def _dl():
@@ -1722,11 +1859,11 @@ async def thumb(request: Request, channel_id: int, msg_id: int, username: str | 
             _msg, d = await _download_media_retry(client, channel_id, msg_id, username, thumb=-1)
             if _msg is None:
                 raise HTTPException(status_code=404, detail="找不到这条视频")
-            return d
-        data = await _dedup_download(("thumb", channel_id, msg_id), _dl)
+            return _msg, d
+        _msg, data = await _dedup_download(("thumb",) + key, _dl)
         if data is None:
             raise HTTPException(status_code=404, detail="这条视频没有缩略图")
-        _thumb_cache.put(key, data)
+        _thumb_cache.put(_media_key(channel_id, msg_id, username, _msg), data)
     return Response(content=data, media_type=_sniff_image_type(data),
                     headers={"Cache-Control": "private, max-age=86400"})
 
@@ -1734,23 +1871,44 @@ async def thumb(request: Request, channel_id: int, msg_id: int, username: str | 
 # ---------- 聊天模式：全部消息（不只是视频）+ 发文字 ----------
 
 def _button_type(cls_name, is_reply_markup):
-    # 按 TL 按钮类名定 type：回复键盘（reply）点了是发送按钮文字，不能走 callback；
+    # 按按钮类型名定 type：新版 TL 按钮是统一 KeyboardButton，类型在 raw.type 里
+    # （KeyboardButtonTypeWebView 等），只看 raw 类名全是 KeyboardButton，分不出来。
+    # 回复键盘（reply）点了是发送按钮文字，不能走 callback；
     # webview/game/buy 在网页里打不开，前端要明确提示去 Telegram 里打开，别裸开/报错。
-    if "WebView" in cls_name or "Webview" in cls_name:
+    name = cls_name or ""
+    if "WebView" in name or "Webview" in name or "SimpleWebView" in name:
         return "webview"
-    if "Game" in cls_name:
+    if "Game" in name:
         return "game"
-    if "Buy" in cls_name:
+    if "Buy" in name:
         return "buy"
-    if "Callback" in cls_name:
+    if "Callback" in name:
         return "callback"
-    if "SwitchInline" in cls_name:
+    if "SwitchInline" in name:
         return "switch"
-    if "Url" in cls_name:
-        return "url"
+    if "UrlAuth" in name or "Url" in name:
+        return "url"  # url-auth 也给 url，前端按普通链接打开
     if is_reply_markup:
         return "reply"  # KeyboardButton 及 RequestPhone/Geo/Poll 等回复键盘按钮
     return "other"
+
+
+def _raw_button_kind_url(raw):
+    # 返回 (类型名, url, query)：类型和 url 可能在 raw 本体，也可能在 raw.type 对象里
+    if raw is None:
+        return "", None, None
+    rtype = getattr(raw, "type", None)
+    if isinstance(rtype, str):
+        kind = rtype
+    elif rtype is not None:
+        kind = type(rtype).__name__
+    else:
+        kind = type(raw).__name__
+    url = getattr(raw, "url", None) or getattr(rtype, "url", None)
+    query = getattr(raw, "query", None)
+    if query is None:
+        query = getattr(rtype, "query", None)
+    return kind, url, query
 
 
 def _inline_buttons(msg):
@@ -1770,8 +1928,12 @@ def _inline_buttons(msg):
                     url = getattr(b, "url", None)
                     query = getattr(b, "inline_query", None)
                     raw = getattr(b, "button", None)
-                    cls = type(raw).__name__ if raw is not None else ""
+                    cls, raw_url, raw_query = _raw_button_kind_url(raw)
                     typ = _button_type(cls, is_reply)
+                    if not url:
+                        url = raw_url  # webview/url/url-auth 的 url 常只在 raw.type 里
+                    if query is None:
+                        query = raw_query
                     if typ == "other":
                         if data is not None:
                             typ = "callback"
@@ -1779,8 +1941,6 @@ def _inline_buttons(msg):
                             typ = "url"
                         elif query is not None:
                             typ = "switch"
-                    if typ == "webview" and not url:
-                        url = getattr(raw, "url", None)
                     r.append({"text": text, "type": typ, "url": url, "query": query})
                 rows.append(r)
             return rows
@@ -1795,9 +1955,8 @@ def _inline_buttons(msg):
                 r = []
                 for b in getattr(row, "buttons", []):
                     text = getattr(b, "text", "") or ""
-                    url = getattr(b, "url", None)
-                    query = getattr(b, "query", None)
-                    typ = _button_type(type(b).__name__, is_reply)
+                    cls, url, query = _raw_button_kind_url(b)
+                    typ = _button_type(cls, is_reply)
                     if typ == "other":
                         if getattr(b, "data", None) is not None:
                             typ = "callback"
@@ -1850,13 +2009,20 @@ _ENTITY_TYPES = {
 }
 
 
-def _msg_entities(msg):
+def _msg_entities(msg, text_limit_utf16=None):
     # 原样返回 entities：offset/length 是 Telegram 的 UTF-16 偏移，前端按 UTF-16 切片处理，
     # 这里不换算（换算错了比不换更糟）。text_url 带 url，mention_name 带 user_id。
+    # 文本被截断时过滤/裁剪超界实体，不然前端按偏移切到截断点外，链接渲染错位
     out = []
     for e in getattr(msg, "entities", None) or []:
+        offset = getattr(e, "offset", 0) or 0
+        length = getattr(e, "length", 0) or 0
+        if text_limit_utf16 is not None:
+            if offset >= text_limit_utf16:
+                continue
+            length = min(length, text_limit_utf16 - offset)
         item = {"type": _ENTITY_TYPES.get(type(e).__name__, type(e).__name__),
-                "offset": getattr(e, "offset", 0), "length": getattr(e, "length", 0)}
+                "offset": offset, "length": length}
         if getattr(e, "url", None):
             item["url"] = e.url
         if getattr(e, "user_id", None) is not None:
@@ -1971,11 +2137,15 @@ def _media_extra(msg):
         voters = {}
         for r in getattr(results, "results", None) or []:
             voters[bytes(getattr(r, "option", b"") or b"")] = getattr(r, "voters", 0)
-        options = [{"text": getattr(o, "text", ""), "voters": voters.get(bytes(getattr(o, "option", b"") or b""), 0)}
+        def _txt(v):
+            # PollAnswer.text / question 可能是 TextWithEntities 对象，取里面的 .text 字符串
+            if isinstance(v, str):
+                return v
+            inner = getattr(v, "text", None)
+            return inner if isinstance(inner, str) else (str(v) if v is not None else "")
+        options = [{"text": _txt(getattr(o, "text", "")), "voters": voters.get(bytes(getattr(o, "option", b"") or b""), 0)}
                    for o in getattr(p, "answers", None) or []]
-        question = getattr(p, "question", "")
-        if not isinstance(question, str):
-            question = getattr(question, "text", "") or ""
+        question = _txt(getattr(p, "question", ""))
         extra["poll"] = {"question": question, "options": options,
                          "total_voters": getattr(results, "total_voters", None),
                          "closed": bool(getattr(p, "closed", False)),
@@ -2041,15 +2211,17 @@ def _message_info(msg, entity=None):
                 vw, vh = getattr(a, "w", None), getattr(a, "h", None)
             if isinstance(a, DocumentAttributeFilename):
                 filename = a.file_name
+    if getattr(msg, "sticker", None) is not None:
+        is_sticker = True
     media_cls = type(getattr(msg, "media", None)).__name__
     if getattr(msg, "action", None) is not None:
         kind = "service"
     elif msg.photo:
         kind = "photo"
+    elif is_sticker:
+        kind = "sticker"  # 视频贴纸 mime 是 video/webm，必须排在 video 前面
     elif msg.video or (doc is not None and (doc.mime_type or "").startswith("video/")):
         kind = "video"
-    elif is_sticker:
-        kind = "sticker"
     elif is_voice:
         kind = "voice"
     elif doc is not None and ((doc.mime_type or "").startswith("audio/") or audio_title or audio_performer):
@@ -2074,6 +2246,8 @@ def _message_info(msg, entity=None):
     # 否则先只显示日期，图片一到就把下面内容顶下去，加载更早消息时就会跳。
     # 没尺寸的照片（极少）就返回空，前端按老样子显示，仍可能轻微跳一下。
     pw = ph = None
+    if kind == "sticker" and vw and vh:
+        pw, ph = vw, vh  # 贴纸尺寸给前端占位，图片后到不跳版
     if msg.photo:
         try:
             sizes = [s for s in (msg.photo.sizes or [])
@@ -2125,9 +2299,23 @@ def _message_info(msg, entity=None):
             has_comments = False
     extra, media_text = _media_extra(msg)
     action_text = _action_text(msg, sender_name) if kind == "service" else None
-    text = (msg.raw_text or "")[:2000]
+    raw_text = msg.raw_text or ""
+    text = raw_text[:2000]
+    # entities 只对原文成立：截断时按截断后文本的 UTF-16 长度裁剪；无原文（系统/媒体文案）不给实体
+    entities = _msg_entities(msg, len(text.encode("utf-16-le")) // 2) if raw_text else []
     if not text:
         text = (action_text or media_text or "")[:2000]
+    # via_bot：前端按 m.via_bot 读名字，旧字段 via_bot_id 它不认。名字只查缓存不发网络
+    via_bot_id = getattr(msg, "via_bot_id", None)
+    via_bot = None
+    _vb = getattr(msg, "via_bot", None)
+    if _vb is not None:
+        via_bot = getattr(_vb, "username", None) or getattr(_vb, "first_name", None)
+        if via_bot_id is None:
+            via_bot_id = getattr(_vb, "id", None)
+    if not via_bot and via_bot_id is not None:
+        _name, _uname = _entity_name_by_id("u", via_bot_id)
+        via_bot = _uname or _name
     # 转发来源：from_name 是隐藏账号时的名字，from_id 是来源 peer（名字只查缓存不发网络）
     fwd = None
     fwd_from = getattr(msg, "fwd_from", None)
@@ -2155,7 +2343,7 @@ def _message_info(msg, entity=None):
             "kind": kind,
             "text": text,
             "text_truncated": len(msg.raw_text or "") > 2000,
-            "entities": _msg_entities(msg),
+            "entities": entities,
             "date": msg.date.isoformat() if msg.date else None,
             "edit_date": msg.edit_date.isoformat() if getattr(msg, "edit_date", None) else None,
             "size": doc.size if doc is not None else None,
@@ -2177,7 +2365,7 @@ def _message_info(msg, entity=None):
             "pinned": bool(getattr(msg, "pinned", False)),
             "grouped_id": getattr(msg, "grouped_id", None),
             "spoiler": bool(getattr(getattr(msg, "media", None), "spoiler", False)),
-            "via_bot_id": getattr(msg, "via_bot_id", None),
+            "via_bot": via_bot, "via_bot_id": via_bot_id,
             "fwd_from": fwd,
             "reply_to": reply,
             "action_text": action_text,
@@ -2480,18 +2668,19 @@ async def avatar(request: Request, channel_id: int, msg_id: int, username: str |
 async def photo(request: Request, channel_id: int, msg_id: int, username: str | None = None):
     check_web_auth(request)
     client = await require_login()
-    key = (channel_id, msg_id)
+    key = _media_key(channel_id, msg_id, username)
     data = _photo_cache.get(key)
     if data is None:
         async def _dl():
             _msg, d = await _download_media_retry(client, channel_id, msg_id, username)
-            if _msg is None or not _msg.photo:
+            # 贴纸是 document 不是 photo：只认 photo 时贴纸图永远 404
+            if _msg is None or not (getattr(_msg, "photo", None) or getattr(_msg, "sticker", None)):
                 raise HTTPException(status_code=404, detail="这条消息没有图片")
-            return d
-        data = await _dedup_download(("photo", channel_id, msg_id), _dl)
+            return _msg, d
+        _msg, data = await _dedup_download(("photo",) + key, _dl)
         if data is None:
             raise HTTPException(status_code=404, detail="图片下载失败")
-        _photo_cache.put(key, data)
+        _photo_cache.put(_media_key(channel_id, msg_id, username, _msg), data)
     return Response(content=data, media_type=_sniff_image_type(data),
                     headers={"Cache-Control": "private, max-age=86400"})
 
@@ -2935,7 +3124,7 @@ async def _parallel_gen(client, media, total, start, end, channel_id=None, msg_i
                 # 小探测不会把 2 字节的头存进去覆盖旧的
                 head_buf.extend(data[:_HEAD_SIZE - len(head_buf)])
                 if len(head_buf) >= _HEAD_SIZE or len(head_buf) == total:
-                    _head_cache.put((channel_id, msg_id, q or 0), bytes(head_buf))
+                    _head_cache.put(_media_key(channel_id, msg_id, username, None, q or 0), bytes(head_buf))
             yield data
     except asyncio.CancelledError:
         for t in in_flight.values():
@@ -3106,7 +3295,7 @@ async def blob(request: Request, body: BlobIn):
             # 以前 /api/blob 完全不看缓存，每一段都要重新走一遍 Telegram，于是“加载很慢”。
             # 帧 0 的 counter 从 0 算，跟这里内存加密用的 0 完全一致；head 只会是 512KB（整块）
             # 或整个小文件，所以第 0 帧正好是 head 里的一段，缓存里的一帧不多不少。
-            head = _head_cache.get((body.c, body.m, body.q or 0)) if frame_start == 0 else None
+            head = _head_cache.get(_media_key(body.c, body.m, body.u, msg, body.q or 0)) if frame_start == 0 else None
             if head:
                 take_head = min(stop, len(head))
                 if take_head > 0:
@@ -3188,10 +3377,6 @@ async def service_worker():
 
 @app.get("/stream/{channel_id}/{msg_id}")
 async def stream(request: Request, channel_id: int, msg_id: int, username: str | None = None, q: int | None = None):
-    # strict 模式：明文 /stream 直接关掉，只允许 Service Worker 解密播放。
-    # 老浏览器（不支持 SW）在这种模式下就看不了，这是有意的取舍。
-    if ENC_MODE == "strict":
-        raise HTTPException(status_code=403, detail="已设置为只走加密流，这个浏览器不支持 Service Worker 播放")
     check_web_auth(request)
     client = await require_login()
     msg = await _get_message(client, channel_id, msg_id, username)
@@ -3201,7 +3386,14 @@ async def stream(request: Request, channel_id: int, msg_id: int, username: str |
     if media is None or doc is None or not getattr(doc, "size", None):
         raise HTTPException(status_code=404, detail="这条消息没有视频")
     total = int(doc.size)
-    mime = doc.mime_type or "video/mp4"
+    mime = doc.mime_type or ""
+    # strict 模式只拦视频明文（视频走 Service Worker 解密播放）；
+    # 音频/语音/文件下载没有加密通道，一并 403 会让它们彻底打不开，放行明文
+    is_video = mime.startswith("video/") or getattr(msg, "video", None) is not None
+    if ENC_MODE == "strict" and is_video:
+        raise HTTPException(status_code=403, detail="已设置为只走加密流，这个浏览器不支持 Service Worker 播放")
+    if not mime:
+        mime = "video/mp4" if is_video else "application/octet-stream"
     # mime 白名单：频道能发任意文档，text/html 内联返回会在 tgweb 同源下执行（XSS 面）。
     # 只有 video/audio 内联播放，其余一律 octet-stream + attachment 下载。
     inline = mime.startswith("video/") or mime.startswith("audio/")
@@ -3230,7 +3422,7 @@ async def stream(request: Request, channel_id: int, msg_id: int, username: str |
         return Response(content=b"", status_code=206 if range_header else 200,
                         media_type=mime, headers=headers)
 
-    head = _head_cache.get((channel_id, msg_id, q or 0))
+    head = _head_cache.get(_media_key(channel_id, msg_id, username, msg, q or 0))
     if head is not None and start < len(head):
         # 请求的整段都在已缓存的头里（Safari 探测、元数据小段）：直接回缓存，不走 Telegram
         if length <= len(head) - start:

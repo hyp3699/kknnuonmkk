@@ -6,7 +6,8 @@ services:
       - "127.0.0.1:9393:9393"
     volumes:
       - ./data:/app/data
-    # 加固：只读根文件系统（只写 data 和 /tmp）、丢全部 capability 只补回入口 chown/降权要的三个、
+    # 加固：只读根文件系统（只写 data 和 /tmp）、丢全部 capability 只补回入口 chown/降权要的几个
+    #（DAC_READ_SEARCH 让入口 chown 能穿进 root 属主 700 的 data 目录）、
     # 禁止提权、资源上限防失控吃光机器。进程本身以非 root 用户 10001 跑（见 Dockerfile 入口）。
     read_only: true
     tmpfs:
@@ -17,6 +18,7 @@ services:
       - CHOWN
       - SETUID
       - SETGID
+      - DAC_READ_SEARCH
     security_opt:
       - no-new-privileges:true
     mem_limit: 2g

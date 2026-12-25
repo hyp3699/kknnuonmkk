@@ -22,7 +22,10 @@ const FIRST_SEG = 2 * 1024 * 1024;       // 每次响应的第一段只要 2MB�
 const SW_WINDOW = 32 * 1024 * 1024;      // SW 给 <video> 的单次响应上限（只在浏览器内部，不出网），后面的段按服务端 cap（默认 8MB）一段段要
                                          // 大了会被 Cloudflare 边缘缓冲/524，起播就卡死
 const KEY_TTL = 5 * 60 * 1000;         // 会话密钥在 SW 内存里留 5 分钟
-const BLOB_TIMEOUT_MS = 30 * 1000;     // blob 连接/读流 stall 超时：挂死就掐掉换域名，别一直转圈
+const BLOB_CONNECT_TIMEOUT_MS = 10 * 1000;  // blob 连接超时（到响应头）：挂住的域名 10 秒就掐掉换下一个，
+                                            // auto 逐域名试也不用每个等 30 秒
+const BLOB_STALL_TIMEOUT_MS = 60 * 1000;    // 读流 stall 超时：已在收字节的慢播放别误杀，
+                                            // 真挂死 60 秒无字节才掐掉走重试/换域名
 const META_TTL = 60 * 1000;            // 视频大小/mime 缓存 1 分钟
 
 // SW 的作用域就是部署路径（例如 /abc123/），所有接口都相对它拼，子路径部署不用改代码。
@@ -91,8 +94,20 @@ function ensureCdnState() {
         const r = await c.match(CDN_STATE_KEY);
         if (r && !cdnBooted) {
           const d = await r.json();
-          // 票据过期（或老版本没写时间戳）：整份作废并删掉，别拿旧票据去走 CDN
-          if (d && !(d.at && nowMs() - d.at < CDN_STATE_TTL)) { try { await c.delete(CDN_STATE_KEY); } catch (e) { /* 忽略 */ } }
+          // 票据过期（或老版本没写时间戳）：旧票据不能再用，但选路（pxs/cdns）保留——
+          // 整份作废会让指定 CDN 静默变回主域名，用户根本不知道。清掉 pt、通知页面重推
+          // 新票据（pt 是哈哈推过来的，SW 自己拿不到）；重推前走指定 CDN 会如实报错，不偷换线路。
+          if (d && !(d.at && nowMs() - d.at < CDN_STATE_TTL)) {
+            try { await c.delete(CDN_STATE_KEY); } catch (e) { /* 忽略 */ }
+            if (!cdnBooted) {
+              cdnState = {
+                pxs: String(d.pxs || 'off'),
+                cdns: Array.isArray(d.cdns) ? d.cdns.filter(function (x) { return x && x.url; }) : [],
+                pt: ''
+              };
+              postToClients({ type: 'tgweb-cdn-expired' });
+            }
+          }
           else if (d && !cdnBooted) {
             cdnState = {
               pxs: String(d.pxs || 'off'),
@@ -395,15 +410,18 @@ function fcKey(ctx, idx) {
 function frameDefer(k) {
   let d = frameInflight.get(k);
   if (d) return d;
-  d = {};
+  d = { gen: cacheGen };
   d.promise = new Promise(function (res, rej) { d.resolve = res; d.reject = rej; });
   d.promise.catch(function () { /* 没人等的时候别变成未处理 rejection */ });
   frameInflight.set(k, d);
   return d;
 }
-function frameSettle(k, data, err) {
+function frameSettle(k, data, err, gen) {
   const d = frameInflight.get(k);
   if (!d) return;
+  // 旧代次（退出登录前）的下载不许 settle 新代次的等待者：帧键相同但账号已换，
+  // 把旧明文喂给新会话就是串号。gen 由 startSegment 传入它启动时的代次。
+  if (gen !== undefined && d.gen !== gen) return;
   frameInflight.delete(k);
   if (err) d.reject(err); else d.resolve(data);
 }
@@ -423,7 +441,13 @@ function fcPut(k, v) {
     frameCacheBytes -= first[1].length;
   }
 }
-function fcClear() { frameCache.clear(); frameCacheBytes = 0; frameInflight.clear(); }
+function fcClear() {
+  frameCache.clear(); frameCacheBytes = 0;
+  // 等待者必须叫醒报错：只 clear 的话他们的 promise 永远不 settle，播放器挂死转圈。
+  const e = new Error('已退出登录'); e.code = 'auth';
+  for (const d of frameInflight.values()) { try { d.reject(e); } catch (e2) { /* 忽略 */ } }
+  frameInflight.clear();
+}
 
 // 在后台下载一段（帧号 fs..fe，整帧对齐），解出一帧就放进 seg.frames 并叫醒等着的消费者。
 // 每段用自己的 ctx 副本：两段同时在下时 lastBase（auto 拉黑用）不会互相覆盖。
@@ -446,7 +470,7 @@ function startSegment(ctx, state, fs, fe, F, fileEnd) {
           seg.frames.push(chunk);
           // 只缓存完整的帧（或文件真正的最后一帧），半帧不进缓存；退出登录后（gen 变了）不许回填
           if (gen === cacheGen && (chunk.length === F || (ctx.total > 0 && idx * F + chunk.length === ctx.total))) fcPut(fcKey(ctx, idx), chunk);
-          frameSettle(fcKey(ctx, idx), chunk, null);
+          frameSettle(fcKey(ctx, idx), chunk, null, gen);
           wake();
         }
         break;
@@ -454,9 +478,14 @@ function startSegment(ctx, state, fs, fe, F, fileEnd) {
         let stop = false;
         if (err && err.code === 'abort') stop = true;
         else if (ctx.signal && ctx.signal.aborted) { err = abortError(); stop = true; }
-        else if (retried || (err && (err.code === 'auth' || err.code === 'nf'))) stop = true;
+        else if (retried || (err && (err.code === 'auth' || err.code === 'nf' || err.code === 'na' || err.code === 'off'))) stop = true;
         if (stop) { seg.err = err; break; }
         retried = true;
+        if (err && err.code === 'flood') {
+          // Telegram 限流：等 3 秒再原位重试一次，立刻重发只会再撞限流
+          await new Promise(function (r) { setTimeout(r, 3000); });
+          if (ctx.signal && ctx.signal.aborted) { seg.err = abortError(); break; }
+        }
         const st = cdnState;
         if (st && st.pxs === 'auto' && cdnList(st).length > 1) cdnBad.set(sctx.lastBase || '', nowMs() + CDN_COOLDOWN);
       }
@@ -464,7 +493,7 @@ function startSegment(ctx, state, fs, fe, F, fileEnd) {
   })().catch(function (e) { if (!seg.err) seg.err = e; }).then(function () {
     seg.done = true;
     // 没下到的帧把等着的人叫醒报错（他们会自己补下），别让 promise 永远挂着
-    for (let i = fs + seg.frames.length; i <= fe; i++) frameSettle(fcKey(ctx, i), null, seg.err || new Error('加密帧流提前结束'));
+    for (let i = fs + seg.frames.length; i <= fe; i++) frameSettle(fcKey(ctx, i), null, seg.err || new Error('加密帧流提前结束'), gen);
     wake();
   });
   return seg;
@@ -516,6 +545,7 @@ async function* framePlaintext(ctx) {
         try { yield trim(await it.wait, it.idx); continue; }
         catch (e) {
           if (ctx.signal && ctx.signal.aborted) throw abortError();
+          if (e && e.code === 'auth') throw e;   // fcClear/退出登录叫醒的：别再自己补下
           // 等的那次失败了：这一帧自己补下（单帧一段，startSegment 里还有一次原位重试）
           const t = startSegment(ctx, state, it.idx, it.idx, F, fileEnd);
           while (!t.frames.length && !t.done) await new Promise(function (r) { t.waiters.push(r); });
@@ -584,7 +614,7 @@ async function* segmentPlaintext(ctx, state, start, end) {
     let r = null;
     let err = null;
     try {
-      // 连接超时：域名挂住不报错也不返回时，30 秒掐掉按 net 走换域名/重试，别一直转圈
+      // 连接超时：域名挂住不报错也不返回时，10 秒掐掉按 net 走换域名/重试，别一直转圈
       const init = cdnInit(ctx, base, body);
       let timer = null, ctrl = null;
       if (typeof AbortController === 'function') {
@@ -593,7 +623,7 @@ async function* segmentPlaintext(ctx, state, start, end) {
           if (ctx.signal.aborted) throw abortError();
           ctx.signal.addEventListener('abort', function () { try { ctrl.abort(); } catch (e) { /* 忽略 */ } }, { once: true });
         }
-        timer = setTimeout(function () { try { ctrl.abort(); } catch (e) { /* 忽略 */ } }, BLOB_TIMEOUT_MS);
+        timer = setTimeout(function () { try { ctrl.abort(); } catch (e) { /* 忽略 */ } }, BLOB_CONNECT_TIMEOUT_MS);
         init.signal = ctrl.signal;
       }
       try {
@@ -627,9 +657,12 @@ async function* segmentPlaintext(ctx, state, start, end) {
       } else if (hst !== 'ok') {
         try { await r.body.cancel(); } catch (e) { /* 忽略 */ }
         err = new Error('blob ' + hst);
-        err.code = hst === 'auth' ? 'auth' : 'nf';
-        // 会话没登录 / 视频不存在：换域名也一样，不用白跑
-        if (hst === 'auth' || hst === 'nf') throw err;
+        // flood=Telegram 限流（可重试）、off=加密流已关闭、na=这条消息没有媒体（后两者永久失败），
+        // 全映射成 nf 会让上层当“视频不存在”直接放弃，限流时明明等一下就能播。
+        err.code = hst === 'auth' ? 'auth' : hst === 'flood' ? 'flood'
+          : hst === 'off' ? 'off' : hst === 'na' ? 'na' : 'nf';
+        // 都是后端状态、和域名无关：换域名也一样，不用白跑（auto 也不换）
+        throw err;
       } else if (!r.headers.get('X-Blob-N') || b64ToBytes(r.headers.get('X-Blob-N')).length !== 8) {
         // 缺 nonce 绝不能拿全零凑：同密钥+同 nonce 会复用 keystream。按坏响应处理，走换域名/重试
         try { await r.body.cancel(); } catch (e) { /* 忽略 */ }
@@ -672,7 +705,7 @@ async function* segmentPlaintext(ctx, state, start, end) {
       if (aborted()) throw abortError();
       let r;
       try {
-        // stall 看门狗：30 秒没字节就掐掉，按断流走原位重试/换域名，别挂死转圈
+        // stall 看门狗：60 秒没字节才掐掉（慢播放帧间隔大，别 30 秒就误杀），按断流走原位重试/换域名
         let stallTimer = null;
         try {
           r = await Promise.race([
@@ -680,7 +713,7 @@ async function* segmentPlaintext(ctx, state, start, end) {
             new Promise(function (_, rej) {
               stallTimer = setTimeout(function () {
                 const e = new Error('加密帧流超时无数据'); e.code = 'net'; rej(e);
-              }, BLOB_TIMEOUT_MS);
+              }, BLOB_STALL_TIMEOUT_MS);
             })
           ]);
         } finally { if (stallTimer) clearTimeout(stallTimer); }

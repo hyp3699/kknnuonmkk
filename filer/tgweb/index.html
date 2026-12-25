@@ -431,11 +431,13 @@ var chatMeta = {};   // _chat_info 的扩展字段：can_send/is_admin/forum/人
 let pendingBotStart = null;   // 深链 ?start= 参数：{key: 用户名或 id, start}，点开始/自动开始时带给 join
 let replyTarget = null;       // 正在回复的消息 {msg_id, text}
 let botCommandsCache = {};    // 机器人命令菜单缓存（按频道 id）
+let joinedGrace = {};         // 最近加入宽限期 {id: 时间戳}：列表缓存还没刷新时别把刚加入的删掉
 function noteChatTypes(list){ (list||[]).forEach(c=>{ if (!c || c.id == null) return;
   if (c.type) chatTypes[c.id] = c.type;
-  chatMeta[c.id] = Object.assign({}, chatMeta[c.id] || {}, c);
+  chatMeta[c.id] = Object.assign({}, c);   // 整份替换：合并会让旧的 can_send/blocked 残留盖住新状态
   // joined 以服务器的 left 标记为准：没加入的公开频道也能看消息，不能当已加入藏掉按钮
-  if (c.joined === true) joinedIds.add(c.id); else if (c.joined === false) joinedIds.delete(c.id); });
+  if (c.joined === true) { joinedIds.add(c.id); joinedGrace[c.id] = Date.now(); }
+  else if (c.joined === false) { joinedIds.delete(c.id); delete joinedGrace[c.id]; } });
   if (currentChannelId) updateJoinButtons(); }
 function typeCn(t){ return {channel:'频道', chat:'群组', bot:'机器人', private:'私聊'}[t] || '频道'; }
 function fmtCount(n){ n = Number(n); if (!isFinite(n) || n <= 0) return ''; return n >= 10000 ? (n/10000).toFixed(1).replace(/\.0$/,'') + '万' : String(n); }
@@ -456,18 +458,25 @@ function updateInputState(){
   if (!row || !hint || !inp) return;
   const meta = chatMeta[currentChannelId] || {};
   const t = chatTypes[currentChannelId];
+  const unblockBar = document.getElementById('unblockBar');
   if (meta.can_send === false) {
     row.classList.add('hidden');
     hint.classList.remove('hidden');
+    // 不能发言时回复条/命令菜单也一起藏，别留着点了没反应的条
+    const rb = document.getElementById('replyBar'); if (rb) rb.classList.add('hidden');
+    hideCmdMenu();
+    // 机器人/私聊 can_send=false 不等于拉黑（可能只是还没开始对话），只有后端明确 blocked 才显示解除拉黑
+    const blocked = meta.blocked === true;
     hint.textContent = (t === 'bot' || t === 'private')
-      ? '现在不能发消息（可能已拉黑，解除拉黑后可发）'
+      ? (blocked ? '你已拉黑对方，解除拉黑后可发消息' : '现在不能发消息')
       : (!joinedIds.has(currentChannelId)
         ? '还没加入，先点上面的「加入」才能发言'
         : (t === 'channel' ? '只有管理员能发消息' : '你现在不能在这个群组发言（可能被禁言或仅管理员可发言）'));
-    if (t === 'bot' || t === 'private') maybeShowUnblock('blocked');
+    if (unblockBar) unblockBar.classList.toggle('hidden', !blocked);
   } else {
     row.classList.remove('hidden');
     hint.classList.add('hidden');
+    if (unblockBar) unblockBar.classList.add('hidden');   // 能发言就别留着解除拉黑条
     inp.placeholder = (meta.is_admin && t === 'channel') ? '以频道身份发布…'
       : (t === 'bot' ? '输入消息，输入 / 看命令…' : '输入消息…');
   }
@@ -543,7 +552,14 @@ async function joinCurrentChannel(startOverride){
   }
 }
 // 邀请链接：先预览（标题/人数/是否需审批）弹确认再加入，不误点直加；已加入直接打开
+let inviteJoinInFlight = false;
 async function invitePreviewJoin(url){
+  if (inviteJoinInFlight) return;   // 防连点/多处同时触发：确认框和加入只走一份
+  inviteJoinInFlight = true;
+  try{ await invitePreviewJoinInner(url); }
+  finally{ inviteJoinInFlight = false; }
+}
+async function invitePreviewJoinInner(url){
   let pv = null;
   try{ pv = await api('/api/invite-preview',{method:'POST', body:JSON.stringify({url})}); }
   catch(e){ if (e.status === 401) { await refreshStatus(); return; } /* 预览接口不可用就退到通用确认 */ }
@@ -564,7 +580,8 @@ async function invitePreviewJoin(url){
     if (d.joined?.id) { noteChatTypes([d.joined]); joinedIds.add(d.joined.id);
       if (currentChannelId && currentChannelId !== d.joined.id) pushNavStack();
       await loadChat(d.joined.id, d.joined.title||title, d.joined.username||''); }
-    else { alert('已提交加入申请，等管理员审批'); loadChannels(); }
+    else if (d.approval || d.request_needed || d.pending) { alert('已提交加入申请，等管理员审批'); loadChannels(); }
+    else { alert('已加入'); loadChannels(); }   // joined 为空但没说要审批：别误报等审批
   }catch(e){ alert(e.message); }
 }
 function maybeShowUnblock(msg){
@@ -626,19 +643,24 @@ async function api(path, opts={}) {
   }finally{ clearTimeout(timer); }
   if (r.status === 401) {
     const d = await r.json().catch(()=>({}));
-    const err = new Error(d.detail === 'need_web_auth' ? '需要先输入网页账号密码' : (d.detail || '未登录账号'));
+    const err = new Error(d.detail === 'need_web_auth' ? '需要先输入网页账号密码' : detailText(d.detail, '未登录账号'));
     err.status = 401;
     if (d.detail === 'need_web_auth') showGate();
     throw err;
   }
   const d = await r.json().catch(()=>({}));
-  if (!r.ok) { const err = new Error(d.detail || ('请求失败 '+r.status)); err.status = r.status; throw err; }
+  if (!r.ok) { const err = new Error(detailText(d.detail, '请求失败 '+r.status)); err.status = r.status; throw err; }
   return d;
 }
 // 加载出错：只有未登录（401）才回登录检查，普通错误（FloodWait/超时）只提示、留在当前页
 async function loadError(e){
   if (e && e.status === 401) { await refreshStatus(); return; }
   alert(e.message);
+}
+function detailText(detail, fallback){
+  if (Array.isArray(detail)) return detail.map(x=> (x && typeof x === 'object') ? (x.msg || x.message || x.detail || JSON.stringify(x)) : String(x)).join('；') || fallback;
+  if (detail && typeof detail === 'object') return detail.msg || detail.message || JSON.stringify(detail);
+  return detail || fallback;
 }
 function fmtSize(n){ if(n==null) return ''; const u=['B','KB','MB','GB']; let i=0; while(n>=1024&&i<3){n/=1024;i++;} return n.toFixed(1)+' '+u[i]; }
 function fmtDur(s){ if(s==null) return ''; s = Math.round(s); return Math.floor(s/60)+':'+String(s%60).padStart(2,'0'); }
@@ -1288,7 +1310,7 @@ function renderSearchPage(){
   const hasPrev = searchPage > 0;
   box.innerHTML = `<div style="text-align:right;margin-bottom:6px"><button data-action="close" style="padding:4px 10px;font-size:13px">× 关闭</button></div>` + page.map(r=>
     `<div class="item search-item" data-id="${r.id}" data-title="${esc(r.title)}" data-username="${esc(r.username||'')}" data-type="${esc(r.type||'channel')}"><b>${linkify(esc(r.title))}</b>${chatBadges(r)} ${r.username?`<span class="chat-link">@${esc(r.username)}</span>`:''} <span class="muted">${typeCn(r.type)}</span><br>
-     <button data-action="join" data-ch="${esc(r.username||r.id)}" ${r.joined && r.type!=='bot' ? 'disabled':''}>${r.type==='bot' ? '开始' : (r.joined?'已加入':'加入')}</button>
+     ${r.type==='private' ? '' : `<button data-action="join" data-ch="${esc(r.username||r.id)}" ${r.joined && r.type!=='bot' ? 'disabled':''}>${r.type==='bot' ? '开始' : (r.joined?'已加入':'加入')}</button>`}
      <button data-action="chat">聊天</button>
      <button data-action="video">视频</button></div>`).join('')
     + `<div style="text-align:center;margin:12px 0"><span class="muted">第 ${searchPage + 1} 页，共 ${searchResultsCache.length} 条</span><br>
@@ -1298,6 +1320,7 @@ function renderSearchPage(){
 async function doSearch(){
   const raw = document.getElementById('q').value.trim(); if(!raw) return;
   // 邀请链接粘进搜索框：直接走预览确认加入，不拿整条链接去搜（必然搜不到）
+  if (/^\+[A-Za-z0-9_-]{8,}$/.test(raw)) { await invitePreviewJoin('https://t.me/' + raw); return; }   // 裸 +邀请码
   if (/t\.me\/(\+|joinchat\/)/i.test(raw)) {
     let u = raw; if (!/^https?:\/\//i.test(u)) u = 'https://' + u.replace(/^.*?(t\.me\/)/i, '$1');
     await invitePreviewJoin(u);
@@ -1322,8 +1345,8 @@ async function joinChannel(ch){
     const d = await api('/api/join',{method:'POST',body:JSON.stringify({channel:ch})});
     if (d.joined) noteChatTypes([d.joined]);
     if (d.joined?.type !== 'bot') alert('已加入：'+(d.joined?.title||ch));
-    if (d.joined?.id) { joinedIds.add(d.joined.id); loadChat(d.joined.id, d.joined.title||ch, d.joined.username||''); }
-    else loadChannels();
+    if (d.joined?.id) { joinedIds.add(d.joined.id); joinedGrace[d.joined.id] = Date.now(); loadChat(d.joined.id, d.joined.title||ch, d.joined.username||''); }
+    else { if (d.approval || d.request_needed || d.pending) alert('已提交加入申请，等管理员审批'); loadChannels(); }
   }catch(e){ alert(e.message); maybeShowUnblock(e.message); }
 }
 async function loadChannels(){
@@ -1331,9 +1354,15 @@ async function loadChannels(){
   try{
     const d = await api('/api/channels');
     if (seq !== channelsSeq) return;
-    // 合并不全量覆盖：后端列表有缓存，刚加入的频道可能还没进列表，全量覆盖会让加入按钮复活；
-    // 删除靠 noteChatTypes 里 joined=false 的标记。
+    // 列表里有的算已加入；列表里没有的（已退出/被踢）从 joinedIds 删掉，
+    // 但刚加入的给 2 分钟宽限期：后端列表缓存没刷新时别把加入按钮弄复活。
+    const inList = new Set(d.channels.map(c=>c.id));
     d.channels.forEach(c=>{ if (c.joined !== false) joinedIds.add(c.id); });
+    [...joinedIds].forEach(id=>{
+      if (!inList.has(id) && !(joinedGrace[id] && Date.now() - joinedGrace[id] < 120000)) {
+        joinedIds.delete(id); delete joinedGrace[id];
+      }
+    });
     noteChatTypes(d.channels);
     document.getElementById('channels').innerHTML = d.channels.length ? d.channels.map(c=>
       `<div class="channel-card" data-id="${c.id}" data-title="${esc(c.title)}" data-username="${esc(c.username||'')}" data-type="${esc(c.type||'channel')}"><b>${esc(c.title)}</b>${chatBadges(c)} <span class="muted">${typeCn(c.type)}</span><br>
@@ -1485,7 +1514,7 @@ function closePlayer(){
   playerHistoryPushed = false;
   encActive = false;
   // 清晰度菜单/列表不残留到下次打开
-  try{ hideQMenu(); tgQList = null; tgQ = ''; tgQUpdBtn(); }catch(e){}
+  try{ hideQMenu(); tgQList = null; tgQ = ''; tgQForce = null; tgQUpdBtn(); }catch(e){}
   try{ tgPlaying = null; }catch(e){}
   updatePlayerProgress();
 }
@@ -1919,10 +1948,10 @@ function videoCards(videos, channelId){
       : `<div class="thumb-placeholder">▶</div>`;
     const commentBtn = v.has_comments ? `<button onclick="event.stopPropagation();openComments(${channelId},${v.msg_id})" style="margin-left:6px;padding:6px 10px;font-size:13px">💬 评论${v.replies ? ' (' + v.replies + ')' : ''}</button>` : '';
     return `<div class="video-card">
-     <div class="thumb" onclick="playVideo(${channelId},${v.msg_id},${JSON.stringify(currentChannelUsername || '')})">${thumb}<span class="dur">${fmtDur(v.duration)}</span></div>
+     <div class="thumb" data-c="${channelId}" data-m="${v.msg_id}" data-u="${esc(currentChannelUsername || '')}" onclick="playVideo(Number(this.dataset.c),Number(this.dataset.m),this.dataset.u)">${thumb}<span class="dur">${fmtDur(v.duration)}</span></div>
      <div class="video-body"><div class="video-title">${title}</div>
      <span class="muted">${v.date?new Date(v.date).toLocaleString():''} · ${fmtSize(v.size)}</span><br>
-     <button onclick="playVideo(${channelId},${v.msg_id},${JSON.stringify(currentChannelUsername || '')})">播放</button>${commentBtn}</div></div>`;
+     <button data-c="${channelId}" data-m="${v.msg_id}" data-u="${esc(currentChannelUsername || '')}" onclick="playVideo(Number(this.dataset.c),Number(this.dataset.m),this.dataset.u)">播放</button>${commentBtn}</div></div>`;
   }).join('');
 }
 async function loadVideoPage(append){
@@ -2064,26 +2093,40 @@ function firstLinkInText(t){
 // 带 entities 的文本渲染：隐藏链接/@提及按实体切（offset 是 UTF-16，JS 字符串正好对得上）；
 // 没有 entities 就走原来的 linkify。实体重叠/越界的跳过，不崩。
 function renderText(m){
-  const text = String(m.text || '');
-  const ents = Array.isArray(m.entities) ? m.entities.filter(e=>e && e.offset >= 0 && e.length > 0 && e.offset + e.length <= text.length)
-    .sort((a,b)=>a.offset - b.offset) : [];
+  return renderEntities(String(m.text || ''), Array.isArray(m.entities) ? m.entities : []);
+}
+function renderEntities(text, entities){
+  // 只处理链接类实体（url/text_url/mention/mention_name）和 spoiler；
+  // bold/italic/code 等纯格式实体不占位推进，否则嵌套在里面的链接会被当重叠跳过丢掉。
+  // 没被实体盖住的段落走 linkify，裸 URL/@用户名照样可点。
+  const ents = (entities || []).filter(e=>e && e.offset >= 0 && e.length > 0 && e.offset + e.length <= text.length
+      && ['url','text_url','mention','mention_name','spoiler'].includes(e.type))
+    .sort((a,b)=>a.offset - b.offset || b.length - a.length);
   if (!ents.length) return linkify(esc(text)).replace(/\n/g,'<br>');
   let out = '', pos = 0;
   ents.forEach(e=>{
-    if (e.offset < pos) return;   // 重叠的后一个跳过
+    if (e.offset < pos) return;   // 与已处理链接重叠的跳过（纯格式实体已过滤，不会误伤）
     out += linkify(esc(text.slice(pos, e.offset)));
     const seg = text.slice(e.offset, e.offset + e.length);
-    if (e.url && /^https?:\/\//.test(e.url)) {
-      out += isTmeUrl(e.url)
-        ? `<a class="chat-link" data-url="${esc(e.url)}" onclick="event.stopPropagation();openTmeLink(this.dataset.url)">${esc(seg)}</a>`
-        : `<a href="${esc(e.url)}">${esc(seg)}</a>`;
-    } else if (e.username || e.user_id || e.type === 'mention' || e.type === 'mention_name') {
+    if (e.type === 'spoiler') {
+      // spoiler 内部可能还嵌着链接实体：递归渲染内部，第一次点击只去码不穿透
+      const inner = ents.filter(x=>x !== e && x.offset >= e.offset && x.offset + x.length <= e.offset + e.length)
+        .map(x=>Object.assign({}, x, {offset: x.offset - e.offset}));
+      out += `<span class="spoiler" title="点击显示" onclick="if(this.classList.contains('spoiler')){event.stopPropagation();this.classList.remove('spoiler')}">${renderEntities(seg, inner)}</span>`;
+    } else if (e.type === 'url' || e.type === 'text_url') {
+      // url 实体没有 url 字段，链接就是文本本身；text_url 用实体带的 url
+      let url = e.type === 'url' ? seg.trim() : (e.url || '');
+      if (url && !/^https?:\/\//i.test(url)) url = 'https://' + url.replace(/^www\./i, '');
+      if (url && /^https?:\/\//i.test(url)) {
+        out += isTmeUrl(url)
+          ? `<a class="chat-link" data-url="${esc(url)}" onclick="event.stopPropagation();openTmeLink(this.dataset.url)">${esc(seg)}</a>`
+          : `<a href="${esc(url)}">${esc(seg)}</a>`;
+      } else out += linkify(esc(seg));
+    } else {   // mention / mention_name
       const uname = e.username || (seg.startsWith('@') ? seg.slice(1) : '');
       out += uname
-        ? `<a class="chat-link" onclick="event.stopPropagation();openChannelLink('${esc(uname)}')">${esc(seg)}</a>`
+        ? `<a class="chat-link" data-u="${esc(uname)}" onclick="event.stopPropagation();openChannelLink(this.dataset.u)">${esc(seg)}</a>`
         : `<a class="chat-link" onclick="event.stopPropagation();alert('这个用户没有用户名，tgweb 里打不开')">${esc(seg)}</a>`;
-    } else {
-      out += esc(seg);
     }
     pos = e.offset + e.length;
   });
@@ -2092,18 +2135,18 @@ function renderText(m){
 }
 function spoilerWrap(html, m){
   if (!m.spoiler) return html;
-  return `<div class="spoiler-wrap" title="点击显示"><div class="spoiler" onclick="this.classList.remove('spoiler')">${html}</div></div>`;
+  return `<div class="spoiler-wrap" title="点击显示"><div class="spoiler" onclick="if(this.classList.contains('spoiler')){event.stopPropagation();event.preventDefault();this.classList.remove('spoiler')}">${html}</div></div>`;
 }
 // 一条消息的正文（文字+媒体+按钮+评论入口）；相册拼组时复用，opts 可跳过文字/按钮
 function msgBodyHtml(m, channelId, uname, opts){
   opts = opts || {};
   const unameQ = uname ? `?username=${encodeURIComponent(uname)}` : '';
   let body = '';
-  if (!opts.skipText && m.text) body += `<div>${renderText(m)}</div>`;
-  if (!opts.skipText && m.text_truncated) body += '<div class="muted" style="font-size:12px">（内容太长，已截断）</div>';
+  if (!opts.onlyButtons && !opts.skipText && m.text) body += `<div>${renderText(m)}</div>`;
+  if (!opts.onlyButtons && !opts.skipText && m.text_truncated) body += '<div class="muted" style="font-size:12px">（内容太长，已截断）</div>';
   // 特殊媒体的文本字段后端命名不一，容错取几个常见名
   const mediaText = m.media_text || m.poll_text || m.invoice_text || m.description || '';
-  if (m.kind === 'photo' || m.kind === 'sticker') {
+  if (!opts.onlyButtons && (m.kind === 'photo' || m.kind === 'sticker')) {
     const photoLink = firstLinkInText(m.text || '');
     const photoClick = photoLink
       ? (isTmeUrl(photoLink)
@@ -2112,22 +2155,22 @@ function msgBodyHtml(m, channelId, uname, opts){
       : '';
     body += spoilerWrap(`<img src="${WEB_BASE}/photo/${channelId}/${m.msg_id}${unameQ}"${m.pw && m.ph ? ` width="${m.pw}" height="${m.ph}"` : ''} loading="lazy" alt="${m.kind === 'sticker' ? '贴纸' : ''}"${photoClick} onerror="this.outerHTML='<div class=muted>[${m.kind === 'sticker' ? '贴纸' : '图片'}]</div>'">`, m);
   }
-  if (m.kind === 'video' || m.kind === 'video_note') {
+  if (!opts.onlyButtons && (m.kind === 'video' || m.kind === 'video_note')) {
     const thumb = m.has_thumb
       ? `<img src="${WEB_BASE}/thumb/${channelId}/${m.msg_id}${unameQ}" loading="lazy" alt="" onerror="this.parentElement.innerHTML='<div class=thumb-placeholder>▶</div>'">`
       : `<div class="thumb-placeholder">▶</div>`;
-    body += spoilerWrap(`<div class="chat-thumb" onclick="playVideo(${channelId},${m.msg_id},${JSON.stringify(uname || '')})">${thumb}<span class="dur">${fmtDur(m.duration)}</span></div>`, m)
-      + `<button onclick="playVideo(${channelId},${m.msg_id},${JSON.stringify(uname || '')})" style="margin-top:6px;padding:6px 12px;font-size:13px">播放视频</button>`;
+    body += spoilerWrap(`<div class="chat-thumb" data-c="${channelId}" data-m="${m.msg_id}" data-u="${esc(uname || '')}" onclick="playVideo(Number(this.dataset.c),Number(this.dataset.m),this.dataset.u)">${thumb}<span class="dur">${fmtDur(m.duration)}</span></div>`, m)
+      + `<button data-c="${channelId}" data-m="${m.msg_id}" data-u="${esc(uname || '')}" onclick="playVideo(Number(this.dataset.c),Number(this.dataset.m),this.dataset.u)" style="margin-top:6px;padding:6px 12px;font-size:13px">播放视频</button>`;
   }
-  if (m.kind === 'audio' || m.kind === 'voice') {
+  if (!opts.onlyButtons && (m.kind === 'audio' || m.kind === 'voice')) {
     body += `<div class="muted">[${m.kind === 'voice' ? '语音' : '音频'}] ${esc(m.filename || '')} ${m.duration ? fmtDur(m.duration) : ''} ${fmtSize(m.size)}</div>`
       + `<audio controls preload="none" src="${WEB_BASE}/stream/${channelId}/${m.msg_id}${unameQ}"></audio>`;
   }
-  if (m.kind === 'document' || m.kind === 'animation' || m.kind === 'file') {
+  if (!opts.onlyButtons && (m.kind === 'document' || m.kind === 'animation' || m.kind === 'file')) {
     body += `<div class="muted">[文件] ${esc(m.filename || '')} ${fmtSize(m.size)}</div>`
       + `<a class="dl-btn" href="${WEB_BASE}/stream/${channelId}/${m.msg_id}${unameQ}" download>⬇ 下载</a>`;
   }
-  if (m.kind === 'poll') {
+  if (!opts.onlyButtons && (m.kind === 'poll')) {
     const q = m.poll_question || m.question || mediaText;
     if (q && q !== m.text) body += `<div>📊 ${esc(q)}</div>`;
     const optsArr = m.poll_options || m.options || [];
@@ -2140,17 +2183,17 @@ function msgBodyHtml(m, channelId, uname, opts){
     }
     if (!q && !optsArr.length && !m.text) body += '<div class="muted">[投票]</div>';
   }
-  if (m.kind === 'invoice') {
+  if (!opts.onlyButtons && (m.kind === 'invoice')) {
     const t = m.invoice_title || m.title || mediaText;
     const amt = m.invoice_amount || m.amount || '';
     body += `<div>🧾 ${esc(t || '发票')}${amt ? ' · ' + esc(amt) : ''}</div><div class="muted">支付要在 Telegram 里完成</div>`;
   }
-  if (['contact','location','dice','game','webpage','venue'].includes(m.kind)) {
+  if (!opts.onlyButtons && (['contact','location','dice','game','webpage','venue'].includes(m.kind))) {
     const label = {contact:'联系人', location:'位置', dice:'骰子', game:'游戏', webpage:'网页预览', venue:'地点'}[m.kind];
     if (mediaText && mediaText !== m.text) body += `<div>[${label}] ${esc(mediaText)}</div>`;
     else if (!m.text) body += `<div class="muted">[${label}]</div>`;
   }
-  if (!body && !opts.skipText) body = '<div class="muted">[这条消息没有文字]</div>';
+  if (!body && !opts.skipText && !opts.onlyButtons) body = '<div class="muted">[这条消息没有文字]</div>';
   if (!opts.skipButtons && m.buttons && m.buttons.length) {
     kbCache[channelId + ":" + m.msg_id] = m.buttons;
     const kbKeys = Object.keys(kbCache);
@@ -2179,23 +2222,27 @@ function msgMetaHtml(m){
   if (m.views) parts.push('👁 ' + fmtCount(m.views));
   if (m.forwards) parts.push('↗ ' + fmtCount(m.forwards));
   if (m.edit_date) parts.push('已编辑');
-  if (m.via_bot) parts.push('via @' + esc(String(m.via_bot).replace(/^@/,'')));
-  const topic = m.topic_title || (m.reply_to_top_id ? ('话题 #' + m.reply_to_top_id) : '');
+  const viaBot = m.via_bot || m.via_bot_username || '';
+  if (viaBot) parts.push('via @' + esc(String(viaBot).replace(/^@/,'')));
+  else if (m.via_bot_id) parts.push('via 机器人');
+  const replyInfo = m.reply || m.reply_to || {};
+  const topic = m.topic_title || (replyInfo.top_id ? ('话题 #' + replyInfo.top_id) : (m.reply_to_top_id ? ('话题 #' + m.reply_to_top_id) : ''));
   if (topic) parts.push('🧵 ' + esc(topic));
   let fwd = '';
   if (m.fwd_from) {
     const f = m.fwd_from;
     if (typeof f === 'string') fwd = '转发自 ' + esc(f);
-    else if (f.username) fwd = `转发自 <a class="chat-link" onclick="event.stopPropagation();openChannelLink('${esc(f.username)}')">${esc(f.title || ('@' + f.username))}</a>`;
+    else if (f.username) fwd = `转发自 <a class="chat-link" data-u="${esc(f.username)}" onclick="event.stopPropagation();openChannelLink(this.dataset.u)">${esc(f.title || ('@' + f.username))}</a>`;
     else if (f.title) fwd = '转发自 ' + esc(f.title);
   }
   if (fwd) parts.unshift(fwd);
   return parts.length ? `<div class="chat-meta-line">${parts.join(' · ')}</div>` : '';
 }
 function quoteHtml(m){
-  if (!m.reply_to || !m.reply_to.msg_id) return '';
-  const q = m.reply_to.quote || m.reply_to.text || '';
-  return `<div class="chat-quote" onclick="jumpToChatMessage(${m.reply_to.msg_id})">↩ ${esc(q ? String(q).slice(0,80) : ('回复 #' + m.reply_to.msg_id))}</div>`;
+  const r = m.reply || m.reply_to;   // 后端给 reply:{msg_id,top_id,quote_text,peer}，兼容旧 reply_to
+  if (!r || !r.msg_id) return '';
+  const q = r.quote_text || r.quote || r.text || '';
+  return `<div class="chat-quote" onclick="jumpToChatMessage(${Number(r.msg_id)})">↩ ${esc(q ? String(q).slice(0,80) : ('回复 #' + r.msg_id))}</div>`;
 }
 function chatBubble(m, channelId, usernameOverride){
   // 评论页传 usernameOverride=''：头像/图片地址不带原频道用户名，
@@ -2233,7 +2280,7 @@ function chatAlbumBubble(list, channelId, usernameOverride){
     if (m.text) textDone = true;
   });
   const withBtn = list.find(m=>m.buttons && m.buttons.length);
-  if (withBtn) body += msgBodyHtml(withBtn, channelId, uname, {skipText: true, skipComments: true}).replace(/^<div class="muted">\[这条消息没有文字\]<\/div>/, '');
+  if (withBtn) body += msgBodyHtml(withBtn, channelId, uname, {onlyButtons: true, skipText: true, skipComments: true});   // 只取按钮，别把媒体再渲一遍
   const withComments = list.find(m=>m.has_comments);
   if (withComments && chatTypes[channelId] !== 'chat') {
     body += `<div style="margin-top:8px"><button onclick="openComments(${channelId},${withComments.msg_id})" style="padding:6px 12px;font-size:13px">💬 查看评论${withComments.replies ? ' (' + withComments.replies + ')' : ''}</button></div>`;
@@ -2560,13 +2607,16 @@ async function updateCmdMenu(val){
     try{
       const d = await api(`/api/bot-commands?channel_id=${cid}` + (currentChannelUsername ? `&username=${encodeURIComponent(currentChannelUsername)}` : ''));
       botCommandsCache[cid] = d.commands || [];
-    }catch(e){ botCommandsCache[cid] = []; }
+    }catch(e){ hideCmdMenu(); return; }   // 拉取失败不缓存空表，下次输入还能重试
+    // 等的时候可能切了频道/改了输入：按当前状态重算，不拿旧 val 渲染
     if (cid !== currentChatChannelId) return;
+    val = document.getElementById('chatInput').value;
+    if (chatTypes[cid] !== 'bot' || !/^\/[A-Za-z0-9_]*$/.test(val || '')) { hideCmdMenu(); return; }
   }
   const prefix = val.slice(1).toLowerCase();
   const list = botCommandsCache[cid].filter(c=>String(c.command || '').toLowerCase().startsWith(prefix));
   if (!list.length) { hideCmdMenu(); return; }
-  menu.innerHTML = list.map(c=>`<button onclick="pickBotCommand('${esc(String(c.command || '').replace(/^\//,''))}')">/${esc(String(c.command || '').replace(/^\//,''))}<span class="cmd-desc">${esc(c.description || '')}</span></button>`).join('');
+  menu.innerHTML = list.map(c=>`<button data-cmd="${esc(String(c.command || '').replace(/^\//,''))}" onclick="pickBotCommand(this.dataset.cmd)">/${esc(String(c.command || '').replace(/^\//,''))}<span class="cmd-desc">${esc(c.description || '')}</span></button>`).join('');
   menu.classList.remove('hidden');
 }
 function pickBotCommand(cmd){
@@ -2637,7 +2687,8 @@ async function loadCommentPage(appendOlder){
   try{
     const d = await api(`/api/comments?channel_id=${cid}&msg_id=${mid}&limit=30&offset_id=${off}` + (uname ? `&username=${encodeURIComponent(uname)}` : ''));
     if (seq !== commentLoadSeq || cid !== commentChannelId || mid !== commentMsgId) return;   // 切帖了，旧评论别渲染进来
-    commentDiscChannelId = d.discussion_channel_id || cid;
+    commentDiscChannelId = d.discussion_channel_id || null;
+    if (!commentDiscChannelId) { box.innerHTML = '<div class="muted">取不到讨论组，评论打不开。</div>'; if (seq === commentLoadSeq) commentLoading = false; return; }
     const chronological = [...d.messages].reverse();
     chronological.forEach(m=>commentDisplayedIds.add(m.msg_id));
     if (!appendOlder) {
@@ -2679,7 +2730,8 @@ async function pollNewComments(){
   try{
     const d = await api(`/api/comments?channel_id=${cid}&msg_id=${mid}&limit=30&offset_id=0` + (uname ? `&username=${encodeURIComponent(uname)}` : ''));
     if (cid !== commentChannelId || mid !== commentMsgId) return;
-    commentDiscChannelId = d.discussion_channel_id || commentDiscChannelId || cid;
+    commentDiscChannelId = d.discussion_channel_id || commentDiscChannelId;
+    if (!commentDiscChannelId) return;
     const chronological = [...(d.messages || [])].reverse();
     if (chronological.length) {
       const latestIds = new Set(chronological.map(m=>m.msg_id));
@@ -2721,7 +2773,8 @@ async function sendComment(){
     if (cid !== commentChannelId || mid !== commentMsgId) return;   // 切帖了别渲染进来
     const box = document.getElementById('commentMessages');
     if (box.textContent.includes('还没有评论')) box.innerHTML = '';
-    commentDiscChannelId = d.discussion_channel_id || commentDiscChannelId || cid;
+    commentDiscChannelId = d.discussion_channel_id || commentDiscChannelId;
+    if (!commentDiscChannelId) { alert('评论已发送，但取不到讨论组，刷新后查看'); return; }
     if (d.message && d.message.msg_id) commentDisplayedIds.add(d.message.msg_id);
     const lastMsgEl = box.querySelector('.chat-msg:last-child');
     const lastDate = lastMsgEl ? lastMsgEl.dataset.date : null;
@@ -2963,6 +3016,8 @@ if ('serviceWorker' in navigator) {
     // SW 的进展心跳（每 1.5 秒一条）：只要还在稳定收字节，就把起播超时往后推。
     // 手机上加载慢（Telegram 单块就慢、还要过 Cloudflare）不会再被 15 秒的定时器误报成“加密失败”。
     if (d.type === 'tgweb-progress') { encKickWatch(); return; }
+    // SW 里 CDN 票据过期：把当前 CDN 配置重新推给它，不然指定 CDN 过期后一直恢复不了
+    if (d.type === 'tgweb-cdn-expired') { try{ tgCdnSend(); }catch(e){} return; }
     if (d.type !== 'tgweb-enc-error') return;
     // 拖进度条 / 关播放器时 SW 那条流是被浏览器取消的，不是故障：绝不能拿它覆盖角标。
     if (d.code === 'abort') return;
@@ -3129,6 +3184,8 @@ document.getElementById('player').addEventListener('error', ()=>{
   tgPlainFailover();
 });
 async function playVideo(channelId, msgId, usernameOverride, titleOverride){
+  const forceQ = (typeof tgQForce !== 'undefined') ? tgQForce : null;
+  try{ tgQForce = null; }catch(e){}   // 开头就取走清掉：中途关播放器/换视频不残留到下一个
   // 只弹出播放器，不滚动页面、不移动列表位置
   const p = document.getElementById('player');
   // 播放器自己占一个历史条目：返回时先弹回这个条目、只关播放器，
@@ -3177,8 +3234,7 @@ async function playVideo(channelId, msgId, usernameOverride, titleOverride){
   tgQList = await qListP;
   if (document.getElementById('playerModal').classList.contains('hidden')) return;
   if (!tgPlaying || tgPlaying.c !== channelId || tgPlaying.m !== msgId) return;   // 等的时候已经换了别的视频
-  tgQ = (typeof tgQForce !== 'undefined' && tgQForce !== null) ? tgQForce : tgQChoose(tgQList);
-  tgQForce = null;
+  tgQ = (forceQ !== null && forceQ !== undefined) ? forceQ : tgQChoose(tgQList);
   tgQUpdBtn();
   let q = uname ? `?username=${encodeURIComponent(uname)}` : '';
   if (tgQ) q += (q ? '&' : '?') + 'q=' + tgQ;
@@ -3353,11 +3409,16 @@ refreshStatus();
 // ===== 收藏视频（2.5.6）：播放器里点“☆ 收藏”，把视频的 t.me 链接和标题存到服务器；
 // 顶栏“⭐ 收藏”打开列表，可直接播放、打开原消息、复制链接、取消收藏。
 var favs = [], favCur = null, favPrev = null;
-function favLink(c, m, u, ty){ if (u) return `https://t.me/${u}/${m}`; if (ty === 'chat') return ''; return `https://t.me/c/${c}/${m}`; }   // 基本群没有 t.me/c 链接，拼了必挂
+function favLink(c, m, u, ty){ if (u) return `https://t.me/${u}/${m}`;
+  // 基本群没有 t.me/c 链接，拼了必挂；只有确认是超级群(megagroup)/频道才拼，类型不明也不拼
+  const meta = (typeof chatMeta !== 'undefined' && chatMeta[c]) || {};
+  if (ty === 'chat' && meta.megagroup !== true) return '';
+  if (ty !== 'channel' && ty !== 'chat') return '';
+  return `https://t.me/c/${c}/${m}`; }
 function favTitleOf(m){
   const el = document.querySelector(`.chat-msg[data-msg-id="${m}"]`);
   if (el) return el.textContent.trim().replace(/\s+/g,' ').slice(0,80);
-  const b = [...document.querySelectorAll('.video-card')].find(x=>x.innerHTML.indexOf(`playVideo(`)>=0 && x.innerHTML.indexOf(`,${m},`)>=0);
+  const b = [...document.querySelectorAll('.video-card')].find(x=>x.innerHTML.indexOf(`data-m="${m}"`)>=0);
   const t = b && b.querySelector('.video-title');
   return t ? t.textContent.trim().slice(0,80) : '';
 }
@@ -3503,13 +3564,16 @@ function tgQUpdBtn(){
   if (tgQ && tgQList) { const it = tgQList.find(x=>String(x.q) === tgQ); if (it) t = it.h + 'p'; }
   b.textContent = t + (tgQList && tgQList.length > 1 ? ' ▾' : '');
 }
+let showQSeq = 0;
 async function showQMenu(){
+  const seq = ++showQSeq;
   const box = document.getElementById('qList'), hint = document.getElementById('qHint');
   document.getElementById('qMenu').classList.remove('hidden');
   if (!tgQList && tgPlaying) {
     const pc = tgPlaying.c, pm = tgPlaying.m;
     box.textContent = '正在加载…';
     const list = await tgQFetch(pc, pm, tgPlaying.u);
+    if (seq !== showQSeq) return;   // 又点了菜单/换了视频：只有最后一次能渲染
     if (!tgPlaying || tgPlaying.c !== pc || tgPlaying.m !== pm) return;   // 等的时候换了视频，旧列表别赋给新视频
     if (document.getElementById('qMenu').classList.contains('hidden')) return;
     tgQList = list; tgQUpdBtn();
@@ -3528,7 +3592,7 @@ async function showQMenu(){
   hint.textContent = list.length > 1 ? '选了以后其它视频也默认用这个清晰度（没有这一档就用最接近的低一档）。'
     : '这个视频 Telegram 没有转低清版本，只有原画。';
 }
-function hideQMenu(){ document.getElementById('qMenu').classList.add('hidden'); }
+function hideQMenu(){ showQSeq++; document.getElementById('qMenu').classList.add('hidden'); }
 function tgQSet(it){
   hideQMenu();
   localStorage.setItem('tgQPref', it.orig ? '0' : String(it.h));

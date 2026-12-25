@@ -15,11 +15,29 @@ fi
 # ---------- 安装目录防护 ----------
 # TG_APP_DIR/TGWEB_DIR 写错时，卸载 rm -rf、更新覆盖代码都可能伤到系统目录。
 # 系统目录和一级目录一律拒绝；删除/搬移前还必须确认目录里有 tgweb 标记文件。
+# 路径归一化：去尾斜杠、折叠 // 和 .、解 ..（纯字符串，不碰文件系统）。
+# 不归一化的话 /etc/、/root/../etc、//etc 都能绕过下面的系统目录判断。
+_normalize_dir() {
+  local p="$1" part out="" parts=()
+  case "$p" in /*) ;; *) echo "$p"; return 0 ;; esac
+  local IFS='/'
+  read -ra parts <<< "$p"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      ''|.) ;;
+      ..) out="${out%/*}" ;;
+      *) out="$out/$part" ;;
+    esac
+  done
+  echo "${out:-/}"
+}
 _is_system_dir() {
-  case "$1" in
+  local p
+  p="$(_normalize_dir "$1")"
+  case "$p" in
     /|/root|/etc|/home|/usr|/var|/opt|/bin|/sbin|/boot|/dev|/proc|/sys|/tmp|/lib|/lib64) return 0 ;;
   esac
-  case "$1" in
+  case "$p" in
     /*/*) return 1 ;;   # 至少两级，如 /root/telegram-stream
     *) return 0 ;;      # 一级目录或相对路径都不行
   esac
@@ -72,7 +90,8 @@ tg_fetch_code() {
       rm -f "$_t"; rm -rf "$tmp"; tg_rollback_code "$dir"; return 1
     fi
   done
-  chmod +x "$dir/tg" "$dir/tg-domain.sh" "$dir/install.sh" 2>/dev/null
+  for f in $TG_FILES; do [ -f "$dir/$f" ] && chmod 644 "$dir/$f" 2>/dev/null; done
+  chmod 755 "$dir/tg" "$dir/tg-domain.sh" "$dir/install.sh" 2>/dev/null
   rm -rf "$tmp" "$dir/.git"   # 以前 git clone 装的：去掉 .git，以后只从哈哈仓库更新
 }
 # 把 .prev-code 里的上一版代码换回去（更新构建失败时用），同样逐文件原子替换
@@ -80,11 +99,23 @@ tg_rollback_code() {
   local dir="$1" f _t
   [ -d "$dir/.prev-code" ] || return 1
   for f in $TG_FILES; do
-    [ -f "$dir/.prev-code/$f" ] || continue
+    if [ ! -f "$dir/.prev-code/$f" ]; then
+      rm -f "$dir/$f"   # 新版才有的文件：回滚后不许残留，免得新旧混跑
+      continue
+    fi
     _t="$(mktemp "$dir/.tmp.XXXXXX")" || return 1
     cp -f "$dir/.prev-code/$f" "$_t" && mv -f "$_t" "$dir/$f" || { rm -f "$_t"; return 1; }
   done
-  chmod +x "$dir/tg" "$dir/tg-domain.sh" "$dir/install.sh" 2>/dev/null
+  # umask 077 下拷出来的文件默认 600：代码文件明确给 644、脚本 755，不然非 root 连 tg 命令都执行不了
+  for f in $TG_FILES; do [ -f "$dir/$f" ] && chmod 644 "$dir/$f" 2>/dev/null; done
+  chmod 755 "$dir/tg" "$dir/tg-domain.sh" "$dir/install.sh" 2>/dev/null
+  # /usr/local/bin 里的 tg/tg-domain 也换回上一版（更新时先换的 bin，构建失败只回滚代码会新旧不一致）
+  if [ -f "$dir/tg" ] && [ -d /usr/local/bin ]; then
+    _t="$(mktemp /usr/local/bin/.tg.XXXXXX 2>/dev/null)" && cp "$dir/tg" "$_t" && chmod 755 "$_t" && mv -f "$_t" /usr/local/bin/tg || rm -f "$_t"
+  fi
+  if [ -f "$dir/tg-domain.sh" ] && [ -d /usr/local/bin ]; then
+    _t="$(mktemp /usr/local/bin/.tg-domain.XXXXXX 2>/dev/null)" && cp "$dir/tg-domain.sh" "$_t" && chmod 755 "$_t" && mv -f "$_t" /usr/local/bin/tg-domain || rm -f "$_t"
+  fi
   echo "已回滚到上一版代码（.prev-code）。"
 }
 DIR="${TGWEB_DIR:-/root/telegram-stream}"
@@ -139,8 +170,8 @@ else
 fi
 
 # 装 tg 快捷命令和域名工具
-_bin_tmp="$(mktemp /usr/local/bin/.tg.XXXXXX)"; cp "$DIR/tg" "$_bin_tmp"; chmod +x "$_bin_tmp"; mv -f "$_bin_tmp" /usr/local/bin/tg
-_bin_tmp="$(mktemp /usr/local/bin/.tg-domain.XXXXXX)"; cp "$DIR/tg-domain.sh" "$_bin_tmp"; chmod +x "$_bin_tmp"; mv -f "$_bin_tmp" /usr/local/bin/tg-domain
+_bin_tmp="$(mktemp /usr/local/bin/.tg.XXXXXX)"; cp "$DIR/tg" "$_bin_tmp"; chmod 755 "$_bin_tmp"; mv -f "$_bin_tmp" /usr/local/bin/tg
+_bin_tmp="$(mktemp /usr/local/bin/.tg-domain.XXXXXX)"; cp "$DIR/tg-domain.sh" "$_bin_tmp"; chmod 755 "$_bin_tmp"; mv -f "$_bin_tmp" /usr/local/bin/tg-domain
 # tg 默认目录就是 /root/telegram-stream；装到别的目录时用 TG_APP_DIR 指向它
 if [ "$DIR" != "/root/telegram-stream" ]; then
   echo "注意：tg 默认目录是 /root/telegram-stream，你装在 $DIR，请用 TG_APP_DIR=$DIR tg"
@@ -258,7 +289,16 @@ fi
 
 # 容器以非 root 用户（10001）跑：data 属主转过去 session 才读得到（入口脚本也会兜底 chown）
 chown -R 10001:10001 "$DIR/data" 2>/dev/null || true
-(cd "$DIR" && docker compose up -d --build)
+if ! (cd "$DIR" && docker compose up -d --build); then
+  echo "构建失败，正在回滚到上一版代码并重新构建…"
+  if tg_rollback_code "$DIR"; then
+    (cd "$DIR" && docker compose up -d --build) && echo "已回滚并恢复上一版服务。" || echo "回滚后重建也失败，请看 docker compose logs。"
+  else
+    echo "没有上一版代码可回滚（首次安装），请看上面的构建日志。"
+  fi
+  _show_new_auth
+  exit 1
+fi
 sleep 5
 docker compose -f "$DIR/docker-compose.yml" ps
 # 健康检查必须带 WEB_PATH：app 的中间件对不带访问路径的 / 直接回 404，
