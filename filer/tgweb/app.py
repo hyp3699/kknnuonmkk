@@ -22,9 +22,12 @@ from pydantic import BaseModel
 from telethon import TelegramClient
 from telethon.errors import FileReferenceExpiredError, FloodWaitError, SessionPasswordNeededError
 from telethon.tl.functions.channels import JoinChannelRequest
-from telethon.tl.functions.contacts import SearchRequest
-from telethon.tl.functions.messages import ImportChatInviteRequest, DeleteHistoryRequest
-from telethon.tl.types import Channel, Chat, User, DocumentAttributeFilename, DocumentAttributeVideo, PeerChannel, InputMessagesFilterVideo
+from telethon.tl.functions.contacts import SearchRequest, UnblockRequest
+from telethon.tl.functions.messages import ImportChatInviteRequest, DeleteHistoryRequest, CheckChatInviteRequest
+from telethon.tl.functions.users import GetFullUserRequest
+from telethon.tl.types import (Channel, Chat, User, DocumentAttributeFilename, DocumentAttributeVideo,
+                               DocumentAttributeAudio, DocumentAttributeSticker, DocumentAttributeImageSize,
+                               PeerChannel, PeerChat, PeerUser, InputMessagesFilterVideo)
 
 try:
     API_ID = int(os.environ.get("TG_API_ID", "0") or 0)
@@ -336,11 +339,13 @@ async def _shutdown_client():
             pass
 
 
-def _tg_error(e):
+def _tg_error(e, kind=None):
     # 把 Telethon 抛出的错误翻译成用户能看懂的 400/429，不再直接 500
+    # kind：channel/chat/bot/private，发送类错误按对象类型给文案（群里别报“广播频道”）
     name = type(e).__name__
     msg = str(e)
     up = msg.upper()
+    uname = name.upper()
     if "FLOOD" in name.upper() or "FLOOD" in up:
         sec = getattr(e, "seconds", None)
         if sec is None:
@@ -364,6 +369,38 @@ def _tg_error(e):
         return 400, "邀请链接无效"
     if "USER_ALREADY_PARTICIPANT" in up or "ALREADY_PARTICIPANT" in up:
         return 400, "已经在群组里了"
+    if "SLOWMODE" in uname or "SLOWMODE" in up:
+        sec = getattr(e, "seconds", None)
+        if sec is None:
+            m = re.search(r"(\d+)", msg)
+            sec = m.group(1) if m else "?"
+        return 429, f"这个群组开了慢速模式，请 {sec} 秒后再发"
+    if "USER_IS_BLOCKED" in up or "USERISBLOCKED" in uname:
+        return 403, "你已拉黑这个机器人，先解除拉黑才能继续"
+    if "USER_BANNED_IN_CHANNEL" in up or "USERBANNED" in uname:
+        return 403, "你已被这个频道/群组封禁，不能发言"
+    if "USER_NOT_PARTICIPANT" in up or "USERNOTPARTICIPANT" in uname:
+        return 403, "你还没加入，先点加入再发言"
+    if "CHAT_RESTRICTED" in up or "USER_RESTRICTED" in up or "CHATRESTRICTED" in uname:
+        return 403, "你的账号被限制，暂时不能发言"
+    if "MESSAGE_TOO_LONG" in up or "MESSAGETOOLONG" in uname:
+        return 400, "消息太长了，最多 4096 字"
+    if "CHAT_MIGRATED" in up or "CHATMIGRATED" in uname:
+        return 400, "这个基本群已升级为超级群，请从列表里打开升级后的群组"
+    if "WRITE_FORBIDDEN" in up or "WRITEFORBIDDEN" in uname:
+        if kind == "channel":
+            return 403, "这个频道不允许发言，广播频道只有管理员能发消息"
+        if kind == "chat":
+            return 403, "这个群组不允许你发言，可能被禁言或只有管理员能发消息"
+        return 403, "这里不允许发言"
+    if "ADMIN_REQUIRED" in up or "ADMINREQUIRED" in uname:
+        if kind == "channel":
+            return 403, "这个频道不允许发言，需要管理员权限"
+        return 403, "需要管理员权限才能这样做"
+    if "CHANNEL_PRIVATE" in up or "CHANNELPRIVATE" in uname:
+        return 403, "这个频道/群组是私密的或无法访问，可能需要先加入"
+    if "MSG_ID_INVALID" in up or "MESSAGE_ID_INVALID" in up:
+        return 404, "这条消息不存在或已删除"
     return 400, f"请求失败：{msg[:200]}" if msg else "请求失败"
 
 
@@ -786,6 +823,15 @@ def _cache_entity(entity):
             _entity_cache_by_username[ukey] = entity
             _entity_cache_by_username_time[ukey] = time.time()
 
+def _bot_joined(entity):
+    # 机器人 joined 真值：对话缓存里有它就是聊过（已开始），没有就是没开始；
+    # 缓存还没拉过时不知道，给 None，别造假。搜索流程拉完对话后还会再校准一次。
+    if not _dialogs_cache.get("fetched"):
+        return None
+    key = _entity_key(entity)
+    return any(_entity_key(d.entity) == key for d in _dialogs_cache["dialogs"])
+
+
 def _chat_info(entity):
     # 机器人是 User 类型，不是 Channel/Chat：原来 type 一律算 chat，搜索里也分不出来。
     # 超级群组在 Telethon 里也是 Channel，但对用户来说它是群组：删的时候文案写“群组”
@@ -804,13 +850,61 @@ def _chat_info(entity):
         typ = "chat"
     # joined：频道/群组看 left 标记——没加入的公开频道也能预览消息，
     # 以前前端拿"能看到消息/在对话列表里"当已加入，加入按钮就被藏掉了。
+    # 机器人看对话缓存里有没有它（聊过=已开始），查不到给 None。
     joined = None
     if isinstance(entity, (Channel, Chat)):
         joined = not getattr(entity, "left", False)
+    elif typ == "bot":
+        joined = _bot_joined(entity)
+    # can_send / is_admin：前端据此决定输入框显不显示、placeholder 写什么，
+    # 不然广播频道/未加入/被禁言时都能打字，写完才吃一个报错。
+    creator = bool(getattr(entity, "creator", False))
+    admin_rights = getattr(entity, "admin_rights", None)
+    is_admin = bool(creator or admin_rights)
+    deactivated = bool(getattr(entity, "deactivated", False))
+    left = bool(getattr(entity, "left", False))
+    if isinstance(entity, Channel) and not getattr(entity, "megagroup", False):
+        # 广播频道：只有创建者/有发帖权限的管理员能发
+        can_send = bool(not left and (creator or (admin_rights and getattr(admin_rights, "post_messages", False))))
+    elif isinstance(entity, Channel):
+        # 超级群：没加入/被禁言/群默认禁言（且不是管理员）时不能发
+        banned = getattr(entity, "banned_rights", None)
+        default_banned = getattr(entity, "default_banned_rights", None)
+        can_send = bool(not left and not deactivated
+                        and not (banned and getattr(banned, "send_messages", False))
+                        and not (default_banned and getattr(default_banned, "send_messages", False) and not is_admin))
+    elif isinstance(entity, Chat):
+        can_send = bool(not left and not deactivated)
+    else:
+        can_send = True  # 机器人/私聊
+    # restricted：Channel.restricted 是布尔，原因在 restriction_reason 列表里
+    restricted = bool(getattr(entity, "restricted", False))
+    restriction_text = None
+    reasons = getattr(entity, "restriction_reason", None)
+    if reasons:
+        try:
+            restriction_text = "；".join(str(getattr(r, "text", "") or getattr(r, "reason", "")) for r in reasons) or None
+        except Exception:
+            restriction_text = None
+    # linked_id：频道关联的讨论组 id。Channel 本体不一定带这个字段（多在 ChannelFull 里），
+    # 拿得到才给，拿不到给 None，不造假；my_channels 里再用它标记讨论组。
+    linked_id = getattr(entity, "linked_chat_id", None)
     return {"id": getattr(entity, "id", None),
             "title": getattr(entity, "title", None) or getattr(entity, "first_name", ""),
             "username": getattr(entity, "username", None),
-            "type": typ, "joined": joined}
+            "type": typ, "joined": joined,
+            "can_send": can_send, "is_admin": is_admin, "creator": creator,
+            "broadcast": bool(getattr(entity, "broadcast", False)),
+            "megagroup": bool(getattr(entity, "megagroup", False)),
+            "forum": bool(getattr(entity, "forum", False)),
+            "deactivated": deactivated,
+            "participants_count": getattr(entity, "participants_count", None),
+            "verified": bool(getattr(entity, "verified", False)),
+            "scam": bool(getattr(entity, "scam", False)),
+            "fake": bool(getattr(entity, "fake", False)),
+            "restricted": restricted, "restriction_text": restriction_text,
+            "linked_id": linked_id, "linked": False,
+            "slowmode_seconds": getattr(entity, "slowmode_seconds", None)}
 
 
 @app.get("/api/search")
@@ -826,10 +920,17 @@ async def search(request: Request, q: str):
     def add(entity):
         if entity is None or _entity_key(entity) in seen:
             return
+        # 已退出/已升级的基本群是死路：加入按钮点了报错、聊天也进不去，搜索里直接过滤
+        if isinstance(entity, Chat) and (getattr(entity, "left", False) or getattr(entity, "deactivated", False)):
+            return
         seen.add(_entity_key(entity))
         _cache_entity(entity)
         results.append(_chat_info(entity))
 
+    # 邀请链接粘进搜索框：搜是搜不到的，直接把链接原样标出来给前端走预览/加入流程，
+    # 别再拿整条链接去全局搜索然后提示“私密订阅搜不到”。
+    if re.search(r"t\.me/(?:\+|joinchat/)", q) or q.startswith("+"):
+        return {"results": [], "invite": q}
     # 1) 直接解析：t.me/jisou、https://t.me/jisou、jisou、@jisou 一律当成 @jisou
     invite = "/+" in q or "joinchat" in q
     norm = None if invite else _normalize_username(q)
@@ -855,16 +956,27 @@ async def search(request: Request, q: str):
         flood = e
     except Exception:
         pass
-    # 3) 已加入的对话里按名字过滤（中文名、已加的私密频道主要靠这个）
+    # 3) 已加入的对话里按名字过滤（中文名、已加的私密频道主要靠这个），标题和用户名都匹配
+    dialogs = None
     try:
-        for dialog in await _get_dialogs(client):
+        dialogs = await _get_dialogs(client)
+        for dialog in dialogs:
             title = dialog.title or ""
-            if q.lower() in title.lower() or (search_q and search_q.lower() in title.lower()):
+            uname = getattr(dialog.entity, "username", "") or ""
+            if q.lower() in title.lower() or (search_q and search_q.lower() in title.lower()) \
+                    or (search_q and search_q.lower() in uname.lower()):
                 add(dialog.entity)
     except FloodWaitError as e:
         flood = e
     except Exception:
         pass
+    # 机器人 joined 校准：全局搜索那步对话缓存可能还没拉，_chat_info 给的是 None；
+    # 现在对话列表到手了，按“在不在对话里”给真值，前端才知道显示开始还是已开始。
+    if dialogs is not None:
+        dialog_keys = {_entity_key(d.entity) for d in dialogs}
+        for r in results:
+            if r.get("type") == "bot":
+                r["joined"] = ("u", r.get("id")) in dialog_keys
     if not results and flood is not None:
         code, detail = _tg_error(flood)
         raise HTTPException(status_code=code, detail=detail)
@@ -894,6 +1006,7 @@ async def resolve_entity(request: Request, username: str):
 
 class JoinIn(BaseModel):
     channel: str  # @用户名 / t.me/... / t.me/+邀请码 / 数字 id
+    start: str | None = None  # 机器人深链 ?start= 参数，开始时拼成 /start 参数
 
 
 @app.post("/api/join")
@@ -901,12 +1014,34 @@ async def join(request: Request, body: JoinIn):
     check_web_auth(request)
     client = await require_login()
     s = body.channel.strip()
+    # 机器人深链参数：请求体 start 优先，链接里带 ?start= 的也兜底解析，别丢推广/绑定参数
+    start_param = (body.start or "").strip()
+    if not start_param:
+        sm = re.search(r"[?&]start=([A-Za-z0-9_=-]+)", s)
+        if sm:
+            start_param = sm.group(1)
+    start_param = start_param.split()[0][:128] if start_param else ""
     # 私密邀请链接
     m = re.search(r"t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)", s)
     if m:
         try:
             res = await client(ImportChatInviteRequest(m.group(1)))
         except Exception as e:
+            # 已经是成员：当成功，解析出实体正常打开，别报错把用户踢出 tgweb
+            if "ALREADY" in str(e).upper() or "PARTICIPANT" in str(e).upper():
+                entity = None
+                try:
+                    chk = await client(CheckChatInviteRequest(m.group(1)))
+                    entity = getattr(chk, "chat", None)
+                except Exception:
+                    pass
+                if entity is not None:
+                    _cache_entity(entity)
+                    _mark_recently_joined(entity)
+                    info = _chat_info(entity)
+                    info["joined"] = True
+                    return {"ok": True, "joined": info}
+                raise HTTPException(status_code=400, detail="你已经在这个频道/群组里了")
             code, detail = _tg_error(e)
             raise HTTPException(status_code=code, detail=detail)
         entity = res.chats[0] if res.chats else None
@@ -916,7 +1051,9 @@ async def join(request: Request, body: JoinIn):
         if info is not None and isinstance(entity, (Channel, Chat)):
             info["joined"] = True  # 实体上的 left 还是加入前的旧值，返回时覆盖
         return {"ok": True, "joined": info}
-    # 数字 id：先在已加入对话里找，找不到再当 PeerChannel 解析（失败给 400 明示，不抛 500）
+    # 数字 id：先在已加入对话里找，找不到再按 Peer 解析（失败给 400 明示，不抛 500）。
+    # 同号实体（用户/频道/基本群 123 是三个）对话里可能同时存在：按类型优先
+    # 频道 > 基本群 > 用户选，没退出的优先，别拿错对象。
     entity = None
     if re.fullmatch(r"-?\d+", s):
         # Bot API 格式 -1001234567：Telethon 的频道 id 是去掉 -100 前缀的 1234567，不是 abs() 的 1001234567
@@ -924,24 +1061,34 @@ async def join(request: Request, body: JoinIn):
         if s.startswith("-100"):
             cands.append(int(s[4:]))
         cands.append(abs(int(s)))
+        dialogs = await _get_dialogs(client)
         for cid in cands:
             entity = _cached_entity(cid)
             if entity is not None:
+                # 缓存命中的类型为准：对话里同号但类型不同的不能顶替
+                for dialog in dialogs:
+                    if _entity_key(dialog.entity) == _entity_key(entity):
+                        entity = dialog.entity
+                        break
                 break
-            for dialog in await _get_dialogs(client):
-                if dialog.entity.id == cid:
-                    entity = dialog.entity
-                    _cache_entity(entity)
-                    break
-            if entity is not None:
+            matches = [d.entity for d in dialogs if d.entity.id == cid]
+            if matches:
+                def _rank(e):
+                    kind = 0 if isinstance(e, Channel) else 1 if isinstance(e, Chat) else 2
+                    return (bool(getattr(e, "left", False) or getattr(e, "deactivated", False)), kind)
+                entity = sorted(matches, key=_rank)[0]
+                _cache_entity(entity)
                 break
         if entity is None:
             for cid in cands:
-                try:
-                    entity = await client.get_entity(PeerChannel(cid))
+                for peer_cls in (PeerChannel, PeerChat, PeerUser):
+                    try:
+                        entity = await client.get_entity(peer_cls(cid))
+                        break
+                    except Exception:
+                        continue
+                if entity is not None:
                     break
-                except Exception:
-                    continue
             if entity is None:
                 raise HTTPException(status_code=400, detail="找不到这个频道，请重新搜索一次再点加入")
     else:
@@ -961,6 +1108,20 @@ async def join(request: Request, body: JoinIn):
                 _cache_entity(entity)
             except Exception:
                 raise HTTPException(status_code=400, detail="找不到这个频道，请确认用户名/链接正确")
+    # 机器人：“加入”就是发 /start，一律真发，不走下面“已在对话里就成功”的短路——
+    # 清空历史后对话还在列表里，短路会假成功，机器人永远启动不了。重复发 /start 无害。
+    if isinstance(entity, User) and getattr(entity, "bot", False):
+        try:
+            await client.send_message(entity, "/start" + (" " + start_param if start_param else ""),
+                                      parse_mode=None)
+        except Exception as e:
+            code, detail = _tg_error(e, "bot")
+            raise HTTPException(status_code=code, detail="启动机器人失败：" + str(detail))
+        _mark_recently_joined(entity)
+        _invalidate_dialogs()
+        info = _chat_info(entity)
+        info["joined"] = True
+        return {"ok": True, "joined": info}
     # 已经在对话里且没退出的就是已经加入，直接当成功（之前这里对 Chat 类型直接报错，
     # 导致已在群组里的结果点加入也失败，用户就看到“频道不能加入”）。
     # 注意 left=True 的是预览过的公开频道：也在对话列表里，但根本没加入，
@@ -973,16 +1134,6 @@ async def join(request: Request, body: JoinIn):
             if isinstance(entity, (Channel, Chat)):
                 info["joined"] = True
             return {"ok": True, "joined": info}
-    # 机器人：“加入”就是像 Telegram App 里点“开始”一样发 /start，之后它就在对话列表里了
-    if isinstance(entity, User) and getattr(entity, "bot", False):
-        try:
-            await client.send_message(entity, "/start")
-        except Exception as e:
-            code, detail = _tg_error(e)
-            raise HTTPException(status_code=code, detail="启动机器人失败：" + str(detail))
-        _mark_recently_joined(entity)
-        _invalidate_dialogs()
-        return {"ok": True, "joined": _chat_info(entity)}
     if not isinstance(entity, Channel):
         raise HTTPException(status_code=400, detail="这不是频道，这是群组/用户，无法用加入频道的方式加入；群组请用邀请链接，点聊天可以直接进入")
     try:
@@ -1007,6 +1158,87 @@ async def join(request: Request, body: JoinIn):
     return {"ok": True, "joined": info}
 
 
+class InvitePreviewIn(BaseModel):
+    channel: str | None = None  # 邀请链接，和 join 一样传 channel
+    url: str | None = None
+
+
+@app.post("/api/invite-preview")
+async def invite_preview(request: Request, body: InvitePreviewIn):
+    # 点邀请链接先预览再确认（像官方 App）：返回标题/人数/是否需审批/是否已加入，
+    # 前端弹确认框，用户点了加入才真加入，误点转发消息里的链接不会直接进私密群。
+    check_web_auth(request)
+    client = await require_login()
+    s = (body.channel or body.url or "").strip()
+    m = re.search(r"t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)", s)
+    if not m:
+        raise HTTPException(status_code=400, detail="这不是邀请链接")
+    try:
+        chk = await client(CheckChatInviteRequest(m.group(1)))
+    except Exception as e:
+        code, detail = _tg_error(e)
+        raise HTTPException(status_code=code, detail=detail)
+    chat = getattr(chk, "chat", None)  # ChatInviteAlready / ChatInvitePeek 带实体
+    if chat is not None:
+        _cache_entity(chat)
+        info = _chat_info(chat)
+        already = type(chk).__name__ == "ChatInviteAlready"
+        if already:
+            info["joined"] = True
+        return {"ok": True, "already": already, "joined": already,
+                "title": info["title"], "participants_count": info["participants_count"],
+                "request_needed": False, "type": info["type"], "chat": info}
+    # ChatInvite：还没加入，只能拿到标题/人数/类型标记
+    typ = "channel" if getattr(chk, "broadcast", False) else "chat"
+    return {"ok": True, "already": False, "joined": False,
+            "title": getattr(chk, "title", "") or "",
+            "about": getattr(chk, "about", None),
+            "participants_count": getattr(chk, "participants_count", None),
+            "request_needed": bool(getattr(chk, "request_needed", False)),
+            "type": typ, "verified": bool(getattr(chk, "verified", False)),
+            "scam": bool(getattr(chk, "scam", False)), "chat": None}
+
+
+class UnblockIn(BaseModel):
+    channel_id: int
+    username: str | None = None
+
+
+@app.post("/api/unblock")
+async def unblock_user(request: Request, body: UnblockIn):
+    # 解除拉黑机器人/用户：在 TG 里 block 过的机器人发不了消息，这里给个入口不用回 App。
+    check_web_auth(request)
+    client = await require_login()
+    entity = await _channel_entity(client, body.channel_id, body.username)
+    if not isinstance(entity, User):
+        raise HTTPException(status_code=400, detail="只有机器人/用户能解除拉黑")
+    try:
+        await client(UnblockRequest(id=await client.get_input_entity(entity)))
+    except Exception as e:
+        code, detail = _tg_error(e, "bot")
+        raise HTTPException(status_code=code, detail=detail)
+    return {"ok": True}
+
+
+@app.get("/api/bot-commands")
+async def bot_commands(request: Request, channel_id: int, username: str | None = None):
+    # 机器人命令菜单：前端输入 / 时弹列表，不用手打记命令。
+    check_web_auth(request)
+    client = await require_login()
+    entity = await _channel_entity(client, channel_id, username)
+    if not (isinstance(entity, User) and getattr(entity, "bot", False)):
+        raise HTTPException(status_code=400, detail="这不是机器人")
+    try:
+        full = await client(GetFullUserRequest(entity))
+    except Exception as e:
+        code, detail = _tg_error(e, "bot")
+        raise HTTPException(status_code=code, detail=detail)
+    bot_info = getattr(getattr(full, "full_user", None), "bot_info", None)
+    cmds = getattr(bot_info, "commands", None) or []
+    return {"commands": [{"command": getattr(c, "command", ""), "description": getattr(c, "description", "")}
+                         for c in cmds]}
+
+
 class LeaveIn(BaseModel):
     channel_id: int
     username: str | None = None
@@ -1020,14 +1252,12 @@ class ClearIn(BaseModel):
 
 @app.post("/api/clear-history")
 async def clear_history(request: Request, body: ClearIn):
-    # 清空消息（像 TG 客户端的“清空历史记录”）：只清记录，对话保留在列表里。
-    # 只给机器人和私聊用；revoke=True 时私聊对方那边也一起删（机器人不支持，忽略）。
+    # 清空消息（像 TG 客户端的“清空历史记录”）：只清记录，对话保留在列表里，不退出。
+    # 机器人/私聊/群组/频道都支持；revoke=True 时私聊对方那边也一起删（其余忽略）。
     check_web_auth(request)
     client = await require_login()
     entity = await _channel_entity(client, body.channel_id, body.username)
-    if not isinstance(entity, User):
-        raise HTTPException(status_code=400, detail="只有机器人和私聊可以清空消息，频道/群组请用长按删除")
-    revoke = bool(body.revoke) and not getattr(entity, "bot", False)
+    revoke = bool(body.revoke) and isinstance(entity, User) and not getattr(entity, "bot", False)
     try:
         for _ in range(100):
             r = await client(DeleteHistoryRequest(peer=entity, max_id=0, just_clear=True, revoke=revoke))
@@ -1128,6 +1358,11 @@ async def leave_channel(request: Request, body: LeaveIn):
         if _entity_key(ent) == ekey:
             _entity_cache_by_username.pop(uname, None)
             _entity_cache_by_username_time.pop(uname, None)
+    # 退出后清这个频道的消息缓存：不然退出私密频道后 30 分钟内收藏里的视频还能靠缓存播。
+    # _msg_cache 在文件后面定义，运行时查全局即可；key 是 (类型, peer_id, msg_id)。
+    for k in list(globals().get("_msg_cache", {}).keys()):
+        if k[0] == ekey[0] and k[1] == ekey[1]:
+            _msg_cache.pop(k, None)
     return {"ok": True, "deleted": info}
 
 
@@ -1145,8 +1380,11 @@ async def my_channels(request: Request):
         # 机器人就从所有频道里消失了，但其实你从没离开过，消息当然还在。改成机器人也算上，
         # 普通私聊 User 还是不算（只给自己用，不想把私聊都摊在列表里）。
         is_bot = isinstance(e, User) and getattr(e, "bot", False)
-        # 预览过但没加入的公开频道也会出现在对话列表里（left=True），不算已加入，别混进列表
+        # 预览过但没加入的公开频道也会出现在对话列表里（left=True），不算已加入，别混进列表；
+        # 已升级为超级群的基本群（deactivated）是只读旧壳，和新超级群并排会让人点错，一并过滤。
         if isinstance(e, (Channel, Chat)) and getattr(e, "left", False):
+            continue
+        if isinstance(e, Chat) and getattr(e, "deactivated", False):
             continue
         if (isinstance(e, (Channel, Chat)) or is_bot) and _entity_key(e) not in seen:
             seen.add(_entity_key(e))
@@ -1166,10 +1404,19 @@ async def my_channels(request: Request):
             continue  # 普通私聊不进全部频道（旧版本标记过的也过滤掉）
         if isinstance(ent, (Channel, Chat)) and getattr(ent, "left", False):
             continue
+        if isinstance(ent, Chat) and getattr(ent, "deactivated", False):
+            continue
         if _entity_key(ent) not in seen:
             seen.add(_entity_key(ent))
             front.append(_chat_info(ent))
-    return {"channels": front + out}
+    channels = front + out
+    # 讨论组标记：频道实体若带 linked_chat_id，它指向的群就是讨论组，标 linked=True
+    # 前端可显示“XX 的讨论组”；实体没带这个字段时不标记，不造假。
+    linked_ids = {c["linked_id"] for c in channels if c.get("linked_id")}
+    for c in channels:
+        if c["id"] in linked_ids:
+            c["linked"] = True
+    return {"channels": channels}
 
 
 # ---------- 归一化：t.me/jisou / jisou / @jisou 都当成 @jisou ----------
@@ -1216,26 +1463,41 @@ async def _channel_entity(client, channel_id: int, username=None):
         _cached = _cached_entity(channel_id) or _by_username()
         if _cached is not None:
             return _cached
-        for dialog in await _get_dialogs(client):
-            if dialog.entity.id == channel_id:
-                return dialog.entity
+        # 对话遍历比类型：同号用户/频道/基本群可能同时在列表里，只比 id 会拿错对象。
+        # 只有一个匹配直接用；多个匹配且带 username 时先按 username 解析定类型，
+        # 还定不了就按频道 > 基本群 > 用户优先（和 _cached_entity 口径一致）。
+        matches = [d.entity for d in await _get_dialogs(client) if d.entity.id == channel_id]
+        if len(matches) == 1:
+            _cache_entity(matches[0])
+            return matches[0]
+        if len(matches) > 1 and not uname:
+            def _rank(e):
+                return 0 if isinstance(e, Channel) else 1 if isinstance(e, Chat) else 2
+            ent = sorted(matches, key=_rank)[0]
+            _cache_entity(ent)
+            return ent
     if uname:
         try:
             entity = await client.get_entity(uname)
             if entity.id == channel_id:
                 _cache_entity(entity)
                 return entity
-            # id 对不上：用户名已换人，绝不能拿它当目标频道，继续走 PeerChannel 兜底
+            # id 对不上：用户名已换人，绝不能拿它当目标频道，继续走 Peer 兜底
         except FloodWaitError:
             raise
         except Exception:
             pass
-    try:
-        return await client.get_entity(PeerChannel(channel_id))
-    except FloodWaitError:
-        raise
-    except Exception:
-        raise HTTPException(status_code=404, detail="找不到这个频道，请重新搜索一次再点进入")
+    # Peer 兜底依次试频道/基本群/用户：基本群不在对话列表时只试 PeerChannel 必然失败。
+    for peer_cls in (PeerChannel, PeerChat, PeerUser):
+        try:
+            entity = await client.get_entity(peer_cls(channel_id))
+            _cache_entity(entity)
+            return entity
+        except FloodWaitError:
+            raise
+        except Exception:
+            continue
+    raise HTTPException(status_code=404, detail="找不到这个频道，请重新搜索一次再点进入")
 
 
 # 消息对象缓存：缩略图一张、视频拖进度一次 Range，原来每次都 get_messages 重新取消息，
@@ -1364,7 +1626,7 @@ async def _download_media_retry(client, channel_id, msg_id, username, **kw):
         return msg, await client.download_media(msg, file=bytes, **kw)
 
 
-def _video_info(msg):
+def _video_info(msg, entity=None):
     doc = msg.video or msg.document
     if doc is None:
         return None
@@ -1385,7 +1647,10 @@ def _video_info(msg):
     if replies_obj is not None:
         try:
             replies_count = int(getattr(replies_obj, "replies", 0) or 0)
-            has_comments = bool(getattr(replies_obj, "channel_id", None))
+            # 评论区只对广播频道成立：超级群带回复串的消息 replies.channel_id 可能是群自身，
+            # 不分类型会给群视频挂假“评论”按钮，点开报没有评论区。
+            is_broadcast = isinstance(entity, Channel) and not getattr(entity, "megagroup", False)
+            has_comments = bool(is_broadcast and getattr(replies_obj, "channel_id", None))
         except Exception:
             pass
     return {"msg_id": msg.id,
@@ -1398,7 +1663,12 @@ def _video_info(msg):
             "duration": duration,
             "has_thumb": bool(getattr(doc, "thumbs", None)),
             "replies": replies_count,
-            "has_comments": has_comments}
+            "has_comments": has_comments,
+            "views": getattr(msg, "views", None),
+            "forwards": getattr(msg, "forwards", None),
+            "post_author": getattr(msg, "post_author", None),
+            "grouped_id": getattr(msg, "grouped_id", None),
+            "spoiler": bool(getattr(getattr(msg, "media", None), "spoiler", False))}
 
 
 @app.get("/api/videos")
@@ -1414,7 +1684,7 @@ async def videos(request: Request, channel_id: int, limit: int = 30, offset_id: 
     async for msg in client.iter_messages(entity, limit=limit + 1, offset_id=offset_id,
                                           filter=InputMessagesFilterVideo):
         _cache_msg(channel_id, msg)
-        info = _video_info(msg)
+        info = _video_info(msg, entity)
         if info:
             out.append(info)
         if len(out) > limit:
@@ -1463,8 +1733,31 @@ async def thumb(request: Request, channel_id: int, msg_id: int, username: str | 
 
 # ---------- 聊天模式：全部消息（不只是视频）+ 发文字 ----------
 
+def _button_type(cls_name, is_reply_markup):
+    # 按 TL 按钮类名定 type：回复键盘（reply）点了是发送按钮文字，不能走 callback；
+    # webview/game/buy 在网页里打不开，前端要明确提示去 Telegram 里打开，别裸开/报错。
+    if "WebView" in cls_name or "Webview" in cls_name:
+        return "webview"
+    if "Game" in cls_name:
+        return "game"
+    if "Buy" in cls_name:
+        return "buy"
+    if "Callback" in cls_name:
+        return "callback"
+    if "SwitchInline" in cls_name:
+        return "switch"
+    if "Url" in cls_name:
+        return "url"
+    if is_reply_markup:
+        return "reply"  # KeyboardButton 及 RequestPhone/Geo/Poll 等回复键盘按钮
+    return "other"
+
+
 def _inline_buttons(msg):
-    # Telethon 1.45: msg.buttons 是 MessageButton 列表的列表，text / data / url / inline_query 都现成
+    # Telethon 1.45: msg.buttons 是 MessageButton 列表的列表，text / data / url / inline_query 都现成；
+    # 原始 TL 按钮在 b.button，markup 类型在 msg.reply_markup 上，两者结合才能分清回复键盘。
+    markup = getattr(msg, "reply_markup", None)
+    is_reply = type(markup).__name__ == "ReplyKeyboardMarkup"
     try:
         btns = getattr(msg, "buttons", None)
         if btns:
@@ -1476,14 +1769,18 @@ def _inline_buttons(msg):
                     data = getattr(b, "data", None)
                     url = getattr(b, "url", None)
                     query = getattr(b, "inline_query", None)
-                    if data is not None:
-                        typ = "callback"
-                    elif url:
-                        typ = "url"
-                    elif query is not None:
-                        typ = "switch"
-                    else:
-                        typ = "other"
+                    raw = getattr(b, "button", None)
+                    cls = type(raw).__name__ if raw is not None else ""
+                    typ = _button_type(cls, is_reply)
+                    if typ == "other":
+                        if data is not None:
+                            typ = "callback"
+                        elif url:
+                            typ = "url"
+                        elif query is not None:
+                            typ = "switch"
+                    if typ == "webview" and not url:
+                        url = getattr(raw, "url", None)
                     r.append({"text": text, "type": typ, "url": url, "query": query})
                 rows.append(r)
             return rows
@@ -1491,7 +1788,6 @@ def _inline_buttons(msg):
         pass
     # 旧版 reply_markup 兜底
     try:
-        markup = getattr(msg, "reply_markup", None)
         rows = getattr(markup, "rows", None) if markup else None
         if rows:
             out = []
@@ -1499,21 +1795,16 @@ def _inline_buttons(msg):
                 r = []
                 for b in getattr(row, "buttons", []):
                     text = getattr(b, "text", "") or ""
-                    typ = "other"; url = None; query = None
-                    bt = getattr(b, "type", None)
-                    if bt is not None:
-                        cls = type(bt).__name__
-                        if "Callback" in cls:
-                            typ = "callback"
-                        elif "Url" in cls:
-                            typ = "url"; url = getattr(bt, "url", None)
-                        elif "SwitchInline" in cls:
-                            typ = "switch"; query = getattr(bt, "query", None)
-                    else:
+                    url = getattr(b, "url", None)
+                    query = getattr(b, "query", None)
+                    typ = _button_type(type(b).__name__, is_reply)
+                    if typ == "other":
                         if getattr(b, "data", None) is not None:
                             typ = "callback"
-                        elif getattr(b, "url", None):
-                            typ = "url"; url = b.url
+                        elif url:
+                            typ = "url"
+                        elif query is not None:
+                            typ = "switch"
                     r.append({"text": text, "type": typ, "url": url, "query": query})
                 out.append(r)
             return out
@@ -1522,20 +1813,259 @@ def _inline_buttons(msg):
     return []
 
 
-def _message_info(msg):
+def _entity_name_by_id(kind, eid):
+    # 只查缓存不发网络：服务消息/转发来源里只有 id 时，缓存里有就给名字，没有给 None
+    ent = _entity_cache.get((kind, eid))
+    if ent is None:
+        return None, None
+    name = (getattr(ent, "title", None)
+            or ((getattr(ent, "first_name", "") or "") + " " + (getattr(ent, "last_name", "") or "")).strip()
+            or getattr(ent, "username", None))
+    return name or None, getattr(ent, "username", None)
+
+
+def _peer_ref(peer):
+    # PeerUser/PeerChat/PeerChannel -> (类型, id, 名字, username)，名字只查缓存
+    if peer is None:
+        return None
+    for attr, kind in (("channel_id", "channel"), ("chat_id", "chat"), ("user_id", "user")):
+        pid = getattr(peer, attr, None)
+        if pid is not None:
+            name, uname = _entity_name_by_id(kind[0] if kind != "chat" else "g", pid)
+            return {"type": kind, "id": pid, "title": name, "username": uname}
+    return None
+
+
+_ENTITY_TYPES = {
+    "MessageEntityTextUrl": "text_url", "MessageEntityUrl": "url",
+    "MessageEntityMention": "mention", "MessageEntityMentionName": "mention_name",
+    "InputMessageEntityMentionName": "mention_name",
+    "MessageEntityBold": "bold", "MessageEntityItalic": "italic",
+    "MessageEntityCode": "code", "MessageEntityPre": "pre",
+    "MessageEntityStrike": "strike", "MessageEntityUnderline": "underline",
+    "MessageEntitySpoiler": "spoiler", "MessageEntityBlockquote": "blockquote",
+    "MessageEntityCustomEmoji": "custom_emoji", "MessageEntityHashtag": "hashtag",
+    "MessageEntityCashtag": "cashtag", "MessageEntityBotCommand": "bot_command",
+    "MessageEntityEmail": "email", "MessageEntityPhone": "phone",
+}
+
+
+def _msg_entities(msg):
+    # 原样返回 entities：offset/length 是 Telegram 的 UTF-16 偏移，前端按 UTF-16 切片处理，
+    # 这里不换算（换算错了比不换更糟）。text_url 带 url，mention_name 带 user_id。
+    out = []
+    for e in getattr(msg, "entities", None) or []:
+        item = {"type": _ENTITY_TYPES.get(type(e).__name__, type(e).__name__),
+                "offset": getattr(e, "offset", 0), "length": getattr(e, "length", 0)}
+        if getattr(e, "url", None):
+            item["url"] = e.url
+        if getattr(e, "user_id", None) is not None:
+            item["user_id"] = e.user_id
+        if getattr(e, "document_id", None) is not None:
+            item["document_id"] = e.document_id
+        if getattr(e, "language", None):
+            item["language"] = e.language
+        out.append(item)
+    return out
+
+
+def _action_text(msg, actor):
+    # 服务消息翻译成中文文案：不处理的话改名/置顶/加入/直播全是“[这条消息没有文字]”空泡。
+    action = getattr(msg, "action", None)
+    if action is None:
+        return None
+    cls = type(action).__name__
+    who = actor or "有人"
+    title = getattr(action, "title", None)
+    if cls == "MessageActionChatCreate":
+        return f"{who} 创建了群组" + (f"「{title}」" if title else "")
+    if cls == "MessageActionChannelCreate":
+        return f"频道「{title or ''}」已创建"
+    if cls == "MessageActionChatAddUser":
+        names = []
+        for uid in getattr(action, "users", None) or []:
+            name, _u = _entity_name_by_id("u", uid)
+            names.append(name or "新成员")
+        return f"{who} 邀请 {'、'.join(names) or '新成员'} 加入了群组"
+    if cls == "MessageActionChatJoinedByLink":
+        return f"{who} 通过邀请链接加入了群组"
+    if cls == "MessageActionChatJoinedByRequest":
+        return f"{who} 的加入申请已通过"
+    if cls == "MessageActionChatDeleteUser":
+        uid = getattr(action, "user_id", None)
+        name, _u = _entity_name_by_id("u", uid) if uid else (None, None)
+        if uid is not None and uid == getattr(msg, "sender_id", None):
+            return f"{who} 退出了群组"
+        return f"{who} 移除了 {name or '一位成员'}"
+    if cls == "MessageActionChatEditTitle":
+        return f"{who} 将名称改为「{title or ''}」"
+    if cls == "MessageActionChatEditPhoto":
+        return f"{who} 更换了头像"
+    if cls == "MessageActionChatDeletePhoto":
+        return f"{who} 删除了头像"
+    if cls == "MessageActionPinMessage":
+        return f"{who} 置顶了一条消息"
+    if cls == "MessageActionHistoryClear":
+        return "聊天记录已清空"
+    if cls == "MessageActionScreenshotTaken":
+        return f"{who} 截了屏"
+    if cls == "MessageActionContactSignUp":
+        return f"{who} 加入了 Telegram"
+    if cls == "MessageActionChatMigrateTo":
+        return "这个群组已升级为超级群"
+    if cls == "MessageActionChannelMigrateFrom":
+        return "这个超级群由基本群升级而来"
+    if cls == "MessageActionGroupCall":
+        dur = getattr(action, "duration", None)
+        return "语音/视频聊天已结束" + (f"（{dur} 秒）" if dur else "") if dur else "开始了语音/视频聊天"
+    if cls == "MessageActionGroupCallScheduled":
+        return "已预约语音/视频聊天"
+    if cls == "MessageActionInviteToGroupCall":
+        return f"{who} 邀请成员加入语音聊天"
+    if cls == "MessageActionTopicCreate":
+        return f"{who} 创建了话题「{title or ''}」"
+    if cls == "MessageActionTopicEdit":
+        if getattr(action, "closed", None):
+            return f"{who} 关闭了话题"
+        if title:
+            return f"{who} 将话题改名为「{title}」"
+        return f"{who} 修改了话题"
+    if cls == "MessageActionSetMessagesTTL":
+        period = getattr(action, "period", 0) or 0
+        return f"{who} 设置了自动删除（{period} 秒）" if period else f"{who} 关闭了自动删除"
+    if cls == "MessageActionSetChatTheme":
+        return f"{who} 更换了聊天主题"
+    if cls == "MessageActionGameScore":
+        return f"{who} 在游戏中得了 {getattr(action, 'score', '')} 分"
+    if cls == "MessageActionPhoneCall":
+        return "通话记录"
+    if cls == "MessageActionGiftPremium":
+        return f"{who} 赠送了 Premium"
+    if cls == "MessageActionBoostApply":
+        return f"频道获得了 {getattr(action, 'boosts', '')} 次助力"
+    if cls == "MessageActionGiveawayLaunch":
+        return "开始了抽奖活动"
+    if cls == "MessageActionGiveawayResults":
+        return "抽奖活动已结束"
+    if cls == "MessageActionPaymentSent":
+        return "已付款"
+    if cls == "MessageActionWebViewDataSent":
+        return f"{who} 通过机器人提交了数据"
+    if cls == "MessageActionSuggestProfilePhoto":
+        return f"{who} 建议更换头像"
+    if cls == "MessageActionSetChatWallPaper":
+        return f"{who} 更换了聊天壁纸"
+    return "一条系统消息"
+
+
+def _media_extra(msg):
+    # 发票/投票/联系人/位置/骰子/游戏：提取成文本+结构化字段，不再显示空气泡
+    media = getattr(msg, "media", None)
+    cls = type(media).__name__ if media is not None else ""
+    extra = {}
+    text = None
+    poll = getattr(msg, "poll", None)
+    if poll is not None or cls == "MessageMediaPoll":
+        p = getattr(poll, "poll", poll)
+        results = getattr(poll, "results", None)
+        voters = {}
+        for r in getattr(results, "results", None) or []:
+            voters[bytes(getattr(r, "option", b"") or b"")] = getattr(r, "voters", 0)
+        options = [{"text": getattr(o, "text", ""), "voters": voters.get(bytes(getattr(o, "option", b"") or b""), 0)}
+                   for o in getattr(p, "answers", None) or []]
+        question = getattr(p, "question", "")
+        if not isinstance(question, str):
+            question = getattr(question, "text", "") or ""
+        extra["poll"] = {"question": question, "options": options,
+                         "total_voters": getattr(results, "total_voters", None),
+                         "closed": bool(getattr(p, "closed", False)),
+                         "multiple_choice": bool(getattr(p, "multiple_choice", False)),
+                         "quiz": bool(getattr(p, "quiz", False))}
+        lines = [f"[投票] {question}"] + [f"· {o['text']}（{o['voters']} 票）" for o in options]
+        text = "\n".join(lines)
+    elif cls == "MessageMediaInvoice":
+        amount = getattr(media, "total_amount", 0) or 0
+        extra["invoice"] = {"title": getattr(media, "title", ""), "description": getattr(media, "description", ""),
+                            "currency": getattr(media, "currency", ""), "total_amount": amount,
+                            "start_param": getattr(media, "start_param", None)}
+        text = f"[发票] {extra['invoice']['title']} {amount / 100:g} {extra['invoice']['currency']}".strip()
+    elif cls == "MessageMediaContact" or getattr(msg, "contact", None) is not None:
+        c = media if cls == "MessageMediaContact" else msg.contact
+        name = ((getattr(c, "first_name", "") or "") + " " + (getattr(c, "last_name", "") or "")).strip()
+        extra["contact"] = {"name": name, "phone_number": getattr(c, "phone_number", None),
+                            "user_id": getattr(c, "user_id", None)}
+        text = f"[联系人] {name} {extra['contact']['phone_number'] or ''}".strip()
+    elif cls in ("MessageMediaGeo", "MessageMediaGeoLive", "MessageMediaVenue"):
+        geo = getattr(media, "geo", None)
+        extra["geo"] = {"lat": getattr(geo, "lat", None), "long": getattr(geo, "long", None),
+                        "title": getattr(media, "title", None), "address": getattr(media, "address", None)}
+        text = "[位置] " + (extra["geo"]["title"] or extra["geo"]["address"] or
+                            (f"{extra['geo']['lat']}, {extra['geo']['long']}" if extra["geo"]["lat"] is not None else "")).strip()
+    elif cls == "MessageMediaDice" or getattr(msg, "dice", None) is not None:
+        d = media if cls == "MessageMediaDice" else msg.dice
+        extra["dice"] = {"emoticon": getattr(d, "emoticon", None), "value": getattr(d, "value", None)}
+        text = f"{extra['dice']['emoticon'] or '[骰子]'} {extra['dice']['value'] or ''}".strip()
+    elif cls == "MessageMediaGame" or getattr(msg, "game", None) is not None:
+        g = getattr(media, "game", None) or getattr(msg, "game", None)
+        extra["game"] = {"title": getattr(g, "title", ""), "description": getattr(g, "description", "")}
+        text = f"[游戏] {extra['game']['title']}".strip()
+    elif cls == "MessageMediaWebPage":
+        wp = getattr(media, "webpage", None)
+        extra["webpage"] = {"url": getattr(wp, "url", None), "title": getattr(wp, "title", None),
+                            "description": getattr(wp, "description", None),
+                            "site_name": getattr(wp, "site_name", None)}
+    return extra, text
+
+
+def _message_info(msg, entity=None):
     doc = msg.video or msg.document
     duration = None
     filename = None
+    audio_title = audio_performer = sticker_alt = None
+    is_voice = is_sticker = False
+    vw = vh = None
     if doc is not None:
         for a in doc.attributes or []:
             if isinstance(a, DocumentAttributeVideo):
                 duration = a.duration
+                vw, vh = getattr(a, "w", None), getattr(a, "h", None)
+            elif isinstance(a, DocumentAttributeAudio):
+                duration = a.duration
+                is_voice = bool(getattr(a, "voice", False))
+                audio_title = getattr(a, "title", None)
+                audio_performer = getattr(a, "performer", None)
+            elif isinstance(a, DocumentAttributeSticker):
+                is_sticker = True
+                sticker_alt = getattr(a, "alt", None)
+            elif isinstance(a, DocumentAttributeImageSize):
+                vw, vh = getattr(a, "w", None), getattr(a, "h", None)
             if isinstance(a, DocumentAttributeFilename):
                 filename = a.file_name
-    if msg.photo:
+    media_cls = type(getattr(msg, "media", None)).__name__
+    if getattr(msg, "action", None) is not None:
+        kind = "service"
+    elif msg.photo:
         kind = "photo"
     elif msg.video or (doc is not None and (doc.mime_type or "").startswith("video/")):
         kind = "video"
+    elif is_sticker:
+        kind = "sticker"
+    elif is_voice:
+        kind = "voice"
+    elif doc is not None and ((doc.mime_type or "").startswith("audio/") or audio_title or audio_performer):
+        kind = "audio"
+    elif media_cls == "MessageMediaPoll" or getattr(msg, "poll", None) is not None:
+        kind = "poll"
+    elif media_cls == "MessageMediaInvoice":
+        kind = "invoice"
+    elif media_cls == "MessageMediaContact" or getattr(msg, "contact", None) is not None:
+        kind = "contact"
+    elif media_cls in ("MessageMediaGeo", "MessageMediaGeoLive", "MessageMediaVenue"):
+        kind = "geo"
+    elif media_cls == "MessageMediaDice" or getattr(msg, "dice", None) is not None:
+        kind = "dice"
+    elif media_cls == "MessageMediaGame" or getattr(msg, "game", None) is not None:
+        kind = "game"
     elif doc is not None:
         kind = "document"
     else:
@@ -1575,44 +2105,92 @@ def _message_info(msg):
             sender_is_user = False
     elif getattr(msg, "post_author", None):
         sender_name = msg.post_author
+    sender_type = ("user" if isinstance(sender, User)
+                   else "channel" if isinstance(sender, Channel)
+                   else "chat" if isinstance(sender, Chat) else None)
     # 评论：频道帖子的评论不在频道本身，在关联的讨论组里。
     # msg.replies 就是 Telegram 给的评论信息：replies 是条数，channel_id 是讨论组 id，
     # 没有就是 0 / 没有评论区，前端只在有评论区时才显示“查看评论”按钮。
+    # 只对广播频道成立：超级群回复串的 channel_id 可能是群自身，会挂假按钮。
     replies_obj = getattr(msg, "replies", None)
     replies_count = 0
     has_comments = False
     if replies_obj is not None:
         try:
             replies_count = int(getattr(replies_obj, "replies", 0) or 0)
-            has_comments = bool(getattr(replies_obj, "channel_id", None))
+            is_broadcast = isinstance(entity, Channel) and not getattr(entity, "megagroup", False)
+            has_comments = bool(is_broadcast and getattr(replies_obj, "channel_id", None))
         except Exception:
             replies_count = 0
             has_comments = False
-    return {"msg_id": msg.id,
+    extra, media_text = _media_extra(msg)
+    action_text = _action_text(msg, sender_name) if kind == "service" else None
+    text = (msg.text or "")[:2000]
+    if not text:
+        text = (action_text or media_text or "")[:2000]
+    # 转发来源：from_name 是隐藏账号时的名字，from_id 是来源 peer（名字只查缓存不发网络）
+    fwd = None
+    fwd_from = getattr(msg, "fwd_from", None)
+    if fwd_from is not None:
+        ref = _peer_ref(getattr(fwd_from, "from_id", None))
+        fwd = {"from_name": getattr(fwd_from, "from_name", None),
+               "from_id": ref["id"] if ref else None,
+               "from_type": ref["type"] if ref else None,
+               "title": ref["title"] if ref else None,
+               "username": ref["username"] if ref else None,
+               "channel_post": getattr(fwd_from, "channel_post", None),
+               "date": fwd_from.date.isoformat() if getattr(fwd_from, "date", None) else None}
+    # 回复/引用/话题：reply_to_top_id 是话题 id（话题群靠它标注属于哪个话题）
+    reply = None
+    reply_to = getattr(msg, "reply_to", None)
+    reply_msg_id = getattr(reply_to, "reply_to_msg_id", None) or getattr(msg, "reply_to_msg_id", None)
+    top_id = getattr(reply_to, "reply_to_top_id", None)
+    if reply_msg_id or top_id:
+        reply = {"msg_id": reply_msg_id, "top_id": top_id,
+                 "quote_text": getattr(reply_to, "quote_text", None),
+                 "peer": _peer_ref(getattr(reply_to, "reply_to_peer_id", None))}
+    info = {"msg_id": msg.id,
             "replies": replies_count,
             "has_comments": has_comments,
             "kind": kind,
-            "text": (msg.text or "")[:2000],
+            "text": text,
             "text_truncated": len(msg.text or "") > 2000,
+            "entities": _msg_entities(msg),
             "date": msg.date.isoformat() if msg.date else None,
+            "edit_date": msg.edit_date.isoformat() if getattr(msg, "edit_date", None) else None,
             "size": doc.size if doc is not None else None,
             "mime": doc.mime_type if doc is not None else None,
             "duration": duration,
             "filename": filename,
+            "audio_title": audio_title, "audio_performer": audio_performer,
+            "sticker_alt": sticker_alt,
             "has_thumb": bool(doc is not None and getattr(doc, "thumbs", None)),
-            "pw": pw,
-            "ph": ph,
+            "pw": pw, "ph": ph, "vw": vw, "vh": vh,
             "sender_id": getattr(msg, "sender_id", None),
             "sender_name": sender_name,
             "sender_username": sender_username,
             "sender_is_user": sender_is_user,
+            "sender_type": sender_type,
+            "post_author": getattr(msg, "post_author", None),
+            "views": getattr(msg, "views", None),
+            "forwards": getattr(msg, "forwards", None),
+            "pinned": bool(getattr(msg, "pinned", False)),
+            "grouped_id": getattr(msg, "grouped_id", None),
+            "spoiler": bool(getattr(getattr(msg, "media", None), "spoiler", False)),
+            "via_bot_id": getattr(msg, "via_bot_id", None),
+            "fwd_from": fwd,
+            "reply_to": reply,
+            "action_text": action_text,
+            "media_text": media_text,
             "out": bool(getattr(msg, "out", False)),
             "buttons": _inline_buttons(msg)}
+    info.update(extra)  # poll/invoice/contact/geo/dice/game/webpage 结构化字段
+    return info
 
 
 @app.get("/api/messages")
 async def messages(request: Request, channel_id: int, limit: int = 30, offset_id: int = 0, username: str | None = None,
-                   around_id: int = 0, after_id: int = 0):
+                   around_id: int = 0, after_id: int = 0, read: int = 0):
     check_web_auth(request)
     client = await require_login()
     limit = max(1, min(limit, 100))
@@ -1622,7 +2200,7 @@ async def messages(request: Request, channel_id: int, limit: int = 30, offset_id
         newer = []
         async for msg in client.iter_messages(entity, min_id=after_id, reverse=True, limit=limit + 1):
             _cache_msg(channel_id, msg)
-            info = _message_info(msg)
+            info = _message_info(msg, entity)
             if info:
                 newer.append(info)
         has_newer = len(newer) > limit
@@ -1635,14 +2213,14 @@ async def messages(request: Request, channel_id: int, limit: int = 30, offset_id
         older, newer = [], []
         async for msg in client.iter_messages(entity, offset_id=around_id + 1, limit=limit + 1):
             _cache_msg(channel_id, msg)
-            info = _message_info(msg)
+            info = _message_info(msg, entity)
             if info:
                 older.append(info)
         has_more = len(older) > limit
         older = older[:limit]
         async for msg in client.iter_messages(entity, min_id=around_id, reverse=True, limit=16):
             _cache_msg(channel_id, msg)
-            info = _message_info(msg)
+            info = _message_info(msg, entity)
             if info:
                 newer.append(info)
         has_newer = len(newer) > 15
@@ -1655,7 +2233,7 @@ async def messages(request: Request, channel_id: int, limit: int = 30, offset_id
     out = []
     async for msg in client.iter_messages(entity, limit=limit + 1, offset_id=offset_id):
         _cache_msg(channel_id, msg)
-        info = _message_info(msg)
+        info = _message_info(msg, entity)
         if info:
             out.append(info)
         if len(out) > limit:
@@ -1663,6 +2241,13 @@ async def messages(request: Request, channel_id: int, limit: int = 30, offset_id
     has_more = len(out) > limit
     if has_more:
         out = out[:limit]
+    # read=1 且看的是最新一页：标已读，不然网页看完了 Telegram App 里未读数/@提醒还在。
+    # 只在最新页标，翻旧消息/定位老消息不标，免得把没看的新消息也标掉。
+    if read and offset_id == 0 and out:
+        try:
+            await client.send_read_acknowledge(entity, max_id=out[0]["msg_id"])
+        except Exception:
+            pass
     # 返回最新在前，前端聊天页翻转成从旧到新显示
     return {"messages": out, "has_more": has_more,
             "next_offset_id": out[-1]["msg_id"] if has_more and out else None}
@@ -1671,15 +2256,30 @@ async def messages(request: Request, channel_id: int, limit: int = 30, offset_id
 async def _discussion_info(client, channel_id, msg_id, username=None):
     # 找帖子的讨论组：先取原帖，再用 Telethon 的 GetDiscussionMessage 拿到讨论组 peer
     # 和原帖在讨论组里的那条镜像消息 id，评论就是回复那条镜像消息的消息。
-    # _get_comment_data 是 Telethon 内部方法（1.45 里有），没有公开的取评论接口，
-    # 所以直接用它，失败就当没有评论区处理，不让整个页面报错。
+    # _get_comment_data 是 Telethon 内部方法（1.45 里有），没有公开的取评论接口，所以直接用它。
+    # 异常要区分：以前全吞成“没有评论区”，未加入讨论组/FloodWait/帖子已删全都误报。
     msg = await _get_message(client, channel_id, msg_id, username)
     if msg is None:
-        return None
+        raise HTTPException(status_code=404, detail="原帖不存在或已删除")
     entity = await _channel_entity(client, channel_id, username)
     try:
         peer, disc_msg_id = await client._get_comment_data(entity, msg)
-    except Exception:
+    except FloodWaitError:
+        raise
+    except Exception as e:
+        name = type(e).__name__
+        up = str(e).upper()
+        if "PRIVATE" in up or "ADMIN_REQUIRED" in up or "NOT_PARTICIPANT" in up \
+                or "ChannelPrivate" in name or "ChatAdminRequired" in name:
+            raise HTTPException(status_code=403, detail="讨论组无法访问，可能需要先加入讨论组")
+        if "MSG_ID_INVALID" in up or "MESSAGE_ID_INVALID" in up:
+            # 原帖没有讨论组镜像：真没有评论区
+            return None
+        replies_obj = getattr(msg, "replies", None)
+        if replies_obj is not None and getattr(replies_obj, "channel_id", None):
+            # 明明有讨论组却打不开：如实报，别误报没评论区
+            code, detail = _tg_error(e, "chat")
+            raise HTTPException(status_code=code, detail=f"评论区暂时打不开：{detail}")
         return None
     disc_channel_id = getattr(peer, "channel_id", None)
     return (peer, disc_msg_id, disc_channel_id, msg)
@@ -1698,7 +2298,7 @@ async def comments(request: Request, channel_id: int, msg_id: int, limit: int = 
     async for msg in client.iter_messages(peer, reply_to=disc_msg_id, limit=limit + 1, offset_id=offset_id):
         if disc_channel_id:
             _cache_msg(disc_channel_id, msg)
-        info = _message_info(msg)
+        info = _message_info(msg)  # 讨论组是超级群，has_comments 本就该为 False
         if info:
             out.append(info)
         if len(out) > limit:
@@ -1729,17 +2329,14 @@ async def post_comment(request: Request, body: CommentIn):
     disc = await _discussion_info(client, body.channel_id, body.msg_id, body.username)
     if disc is None:
         raise HTTPException(status_code=404, detail="这个帖子没有评论区")
+    if len(text) > 4096:
+        raise HTTPException(status_code=400, detail="评论太长了，最多 4096 字")
     peer, disc_msg_id, disc_channel_id, _orig = disc
     try:
-        sent = await client.send_message(peer, text, reply_to=disc_msg_id)
+        # parse_mode=None 原样发送：默认 markdown 会把用户打的 * _ ` 格式化或吞掉
+        sent = await client.send_message(peer, text, reply_to=disc_msg_id, parse_mode=None)
     except Exception as e:
-        name = type(e).__name__
-        msg = str(e)
-        if "WriteForbidden" in name or "WRITE_FORBIDDEN" in msg or "CHAT_WRITE_FORBIDDEN" in msg:
-            raise HTTPException(status_code=403, detail="这个讨论组不允许发言")
-        if "AdminRequired" in name or "ADMIN" in msg:
-            raise HTTPException(status_code=403, detail="这个讨论组不允许发言，需要权限")
-        code, detail = _tg_error(e)
+        code, detail = _tg_error(e, "chat")
         raise HTTPException(status_code=code, detail=f"评论发送失败：{detail}")
     if disc_channel_id:
         _cache_msg(disc_channel_id, sent)
@@ -1758,7 +2355,7 @@ async def search_messages(request: Request, channel_id: int, q: str, limit: int 
     out = []
     async for msg in client.iter_messages(entity, search=q, limit=limit + 1, offset_id=offset_id):
         _cache_msg(channel_id, msg)
-        info = _message_info(msg)
+        info = _message_info(msg, entity)
         if info:
             out.append(info)
         if len(out) > limit:
@@ -1791,6 +2388,9 @@ async def callback(request: Request, body: CallbackIn):
     rows = _inline_buttons(msg)
     if body.row < 0 or body.col < 0 or body.row >= len(rows) or body.col >= len(rows[body.row]):
         raise HTTPException(status_code=400, detail="按钮位置不对")
+    if rows[body.row][body.col].get("type") != "callback":
+        # 回复键盘/webview/游戏/支付按钮不能走 callback，前端应分别处理，这里兜底拦住
+        raise HTTPException(status_code=400, detail="这个按钮不能这样点")
     try:
         result = await msg.click(i=body.row, j=body.col)
     except Exception as e:
@@ -1809,6 +2409,8 @@ class SendIn(BaseModel):
     channel_id: int
     text: str
     username: str | None = None
+    reply_to: int | None = None  # 回复某条消息的 msg_id
+    top_id: int | None = None    # 话题群的话题 id（话题首条消息 id），不带就发到 General
 
 
 @app.post("/api/send")
@@ -1818,24 +2420,24 @@ async def send_message(request: Request, body: SendIn):
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="消息不能为空")
+    if len(text) > 4096:
+        raise HTTPException(status_code=400, detail="消息太长了，最多 4096 字")
     entity = await _channel_entity(client, body.channel_id, body.username)
+    kind = _chat_info(entity)["type"]
     try:
-        sent = await client.send_message(entity, text)
+        # parse_mode=None 原样发送：发给机器人的参数/密码类文本不能被 markdown 变形。
+        # reply_to 回复某条；话题群带 top_id 时以话题首条为 reply_to 落进该话题。
+        sent = await client.send_message(entity, text, parse_mode=None,
+                                         reply_to=body.reply_to or body.top_id or None)
     except Exception as e:
-        name = type(e).__name__
-        msg = str(e)
-        if "WriteForbidden" in name or "WRITE_FORBIDDEN" in msg or "CHAT_WRITE_FORBIDDEN" in msg:
-            raise HTTPException(status_code=403, detail="这个频道不允许发言，广播频道只有管理员能发消息")
-        if "AdminRequired" in name or "ADMIN" in msg:
-            raise HTTPException(status_code=403, detail="这个频道不允许发言，需要管理员权限")
-        code, detail = _tg_error(e)
+        code, detail = _tg_error(e, kind)
         raise HTTPException(status_code=code, detail=f"发送失败：{detail}")
     # 和没聊过的机器人发第一条消息后它才进对话列表：标记一下，回到列表马上能看到。
     # 普通私聊不标记：全部频道列表不收私聊。
     if isinstance(entity, User) and getattr(entity, "bot", False):
         _mark_recently_joined(entity)
         _invalidate_dialogs()
-    return {"ok": True, "message": _message_info(sent)}
+    return {"ok": True, "message": _message_info(sent, entity)}
 
 
 _photo_cache = _BytesLRU(50 * 1024 * 1024)

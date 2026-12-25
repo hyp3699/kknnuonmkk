@@ -168,6 +168,25 @@ a.kb-btn{display:block}
 .enc-badge.plain{color:#ffcf6b}
 /* 嵌在哈哈里时角标可以点：叫出 🌐「视频走哪里」。独立部署不点（保持不挡画面触摸） */
 .enc-badge.tap{pointer-events:auto;cursor:pointer}
+/* 服务消息（加入/退出/改名/置顶/直播）：居中灰字，不占气泡 */
+.chat-action{text-align:center;margin:10px 0}
+.chat-action span{background:#1a1a1a;color:#999;font-size:12px;padding:4px 12px;border-radius:12px;display:inline-block;max-width:90%}
+.chat-quote{border-left:3px solid #2f9e44;background:#161616;padding:4px 8px;margin-bottom:6px;font-size:13px;color:#bbb;cursor:pointer;border-radius:4px;overflow-wrap:anywhere}
+.chat-meta-line{color:#888;font-size:11px;margin-top:4px}
+.chat-meta-line .chat-link{color:#8ab4ff}
+.spoiler{filter:blur(14px);cursor:pointer}
+.spoiler-wrap{position:relative}
+.reply-btn{background:none;border:none;color:#888;font-size:12px;padding:2px 4px;margin:0;cursor:pointer}
+.cmd-menu{background:#111;border:1px solid #333;border-radius:10px;margin:6px 0;overflow:hidden}
+.cmd-menu button{display:block;width:100%;text-align:left;background:none;border:none;border-bottom:1px solid #222;color:#e8e8e8;padding:9px 12px;margin:0;font-weight:400}
+.cmd-menu button:last-child{border-bottom:none}
+.cmd-menu .cmd-desc{color:#888;font-size:12px;margin-left:8px}
+.send-hint{text-align:center;color:#999;font-size:13px;padding:12px 0}
+.reply-bar{display:flex;align-items:center;gap:8px;background:#111;border:1px solid #222;border-radius:8px;padding:6px 10px;margin:6px 0;font-size:13px;color:#bbb}
+.reply-bar span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.reply-bar button{padding:2px 8px;font-size:12px;margin:0}
+.chat-bubble audio{width:100%;margin-top:6px}
+.dl-btn{display:inline-block;margin-top:6px;padding:6px 12px;font-size:13px;background:#fff;color:#000;border-radius:8px;text-decoration:none;font-weight:600}
 </style></head><body>
 
 <!-- 第一步：网页账号 + 密码，全黑居中登录框 -->
@@ -265,7 +284,7 @@ a.kb-btn{display:block}
     <button id="clearHistBtn" class="toggle-btn hidden" onclick="showClearHistory()">清空消息</button>
   </div>
   <div class="row" style="padding:8px 10px">
-  <input id="chatSearchInput" placeholder="在频道里搜索消息…" style="flex:1">
+  <input id="chatSearchInput" placeholder="搜索消息…" style="flex:1">
   <button onclick="searchChatMessages()">搜索消息</button>
   <button id="clearChatSearchBtn" class="hidden" onclick="clearChatSearch()">× 清除</button>
   </div>
@@ -284,7 +303,14 @@ a.kb-btn{display:block}
   <div id="chatNewMsgBar" class="hidden" style="text-align:center;margin:10px 0">
     <button onclick="showNewChatMessages()">有新消息，点击查看</button>
   </div>
-  <div class="chat-input-row">
+  <div id="unblockBar" class="hidden" style="text-align:center;margin:10px 0">
+    <span class="muted">你已拉黑这个机器人/用户，解除后才能发消息。</span>
+    <button onclick="unblockCurrent()" style="margin-left:6px;padding:6px 12px;font-size:13px">解除拉黑</button>
+  </div>
+  <div id="replyBar" class="reply-bar hidden"><span id="replyBarText"></span><button onclick="clearReply()">× 取消回复</button></div>
+  <div id="cmdMenu" class="cmd-menu hidden"></div>
+  <div id="chatSendHint" class="send-hint hidden"></div>
+  <div class="chat-input-row" id="chatInputRow">
     <input id="chatInput" placeholder="输入消息…">
     <button id="chatSendBtn" onclick="sendChatMessage()">发送</button>
   </div>
@@ -401,11 +427,54 @@ let pollInFlight = false, joinInFlight = false, favInFlight = false;
 let chatDrafts = {}, commentDrafts = {};
 // 清空消息：只对机器人和私聊显示（像 TG 客户端的“清空历史记录”）
 var chatTypes = {};
+var chatMeta = {};   // _chat_info 的扩展字段：can_send/is_admin/forum/人数/verified/scam/restricted
+let pendingBotStart = null;   // 深链 ?start= 参数：{key: 用户名或 id, start}，点开始/自动开始时带给 join
+let replyTarget = null;       // 正在回复的消息 {msg_id, text}
+let botCommandsCache = {};    // 机器人命令菜单缓存（按频道 id）
 function noteChatTypes(list){ (list||[]).forEach(c=>{ if (!c || c.id == null) return;
   if (c.type) chatTypes[c.id] = c.type;
+  chatMeta[c.id] = Object.assign({}, chatMeta[c.id] || {}, c);
   // joined 以服务器的 left 标记为准：没加入的公开频道也能看消息，不能当已加入藏掉按钮
   if (c.joined === true) joinedIds.add(c.id); else if (c.joined === false) joinedIds.delete(c.id); });
   if (currentChannelId) updateJoinButtons(); }
+function typeCn(t){ return {channel:'频道', chat:'群组', bot:'机器人', private:'私聊'}[t] || '频道'; }
+function fmtCount(n){ n = Number(n); if (!isFinite(n) || n <= 0) return ''; return n >= 10000 ? (n/10000).toFixed(1).replace(/\.0$/,'') + '万' : String(n); }
+function chatBadges(c){
+  if (!c) return '';
+  let out = '';
+  if (c.verified) out += ' <span title="已认证">✓</span>';
+  if (c.scam) out += ' <span style="color:#ff6b6b">⚠ 诈骗标记</span>';
+  if (c.fake) out += ' <span style="color:#ff6b6b">⚠ 仿冒标记</span>';
+  if (c.restricted) out += ' <span style="color:#ffcf6b">受限</span>';
+  if (c.participants_count) out += ' <span class="muted">' + fmtCount(c.participants_count) + ' 人</span>';
+  if (c.forum) out += ' <span class="muted">话题群</span>';
+  return out;
+}
+// 能不能发言：后端给了 can_send 才管，字段缺失就照常显示输入框（容错，不误藏）
+function updateInputState(){
+  const row = document.getElementById('chatInputRow'), hint = document.getElementById('chatSendHint');
+  const inp = document.getElementById('chatInput');
+  if (!row || !hint || !inp) return;
+  const meta = chatMeta[currentChannelId] || {};
+  const t = chatTypes[currentChannelId];
+  if (meta.can_send === false) {
+    row.classList.add('hidden');
+    hint.classList.remove('hidden');
+    hint.textContent = (t === 'bot' || t === 'private')
+      ? '现在不能发消息（可能已拉黑，解除拉黑后可发）'
+      : (!joinedIds.has(currentChannelId)
+        ? '还没加入，先点上面的「加入」才能发言'
+        : (t === 'channel' ? '只有管理员能发消息' : '你现在不能在这个群组发言（可能被禁言或仅管理员可发言）'));
+    if (t === 'bot' || t === 'private') maybeShowUnblock('blocked');
+  } else {
+    row.classList.remove('hidden');
+    hint.classList.add('hidden');
+    inp.placeholder = (meta.is_admin && t === 'channel') ? '以频道身份发布…'
+      : (t === 'bot' ? '输入消息，输入 / 看命令…' : '输入消息…');
+  }
+  const si = document.getElementById('chatSearchInput');
+  if (si) si.placeholder = '在' + typeCn(t) + '里搜索消息…';
+}
 function showClearHistory(){
   if (!currentChannelId) return;
   const t = chatTypes[currentChannelId];
@@ -423,8 +492,12 @@ async function doClearHistory(){
   try{
     await api('/api/clear-history',{method:'POST', body:JSON.stringify({channel_id: cid, username: uname || null, revoke})});
     hideClearHistory();
+    if (chatTypes[cid] === 'bot') joinedIds.delete(cid);   // 清空后开始按钮要回来，不然机器人再也启动不了
+    updateJoinButtons();
     if (cid !== currentChannelId) return;   // 等的时候切走了：别清新频道的页面
-    document.getElementById('chatMessages').innerHTML = '<div class="muted">消息已清空。</div>';
+    document.getElementById('chatMessages').innerHTML = chatTypes[cid] === 'bot'
+      ? '<div class="muted">消息已清空。<button onclick="joinCurrentChannel()" style="margin-left:6px;padding:4px 12px">开始</button>（重新发送 /start）</div>'
+      : '<div class="muted">消息已清空。</div>';
     document.getElementById('chatLoadMoreWrap').classList.add('hidden');
     chatOldestId = 0; chatHasMore = false; chatDisplayedIds = new Set(); chatMsgHash = {}; chatNewestId = 0;
     if (typeof hideChatNewMsgBar === 'function') hideChatNewMsgBar();
@@ -439,14 +512,22 @@ function updateJoinButtons(){
     const b = document.getElementById(id);
     if (b) { b.classList.toggle('hidden', !show); b.textContent = isBot ? '开始' : '加入'; }
   });
+  updateInputState();
 }
-async function joinCurrentChannel(){
+async function joinCurrentChannel(startOverride){
   if (!currentChannelId || joinInFlight) return;   // 防连点：机器人不会连发两遍 /start
   const cid = currentChannelId, uname = currentChannelUsername, typ = chatTypes[cid];
+  // 深链 ?start= 参数：存着的那个对上当前机器人就带上，推广/绑定类机器人靠它识别来源
+  let start = startOverride || '';
+  if (!start && pendingBotStart && (pendingBotStart.key === uname || pendingBotStart.key === String(cid))) start = pendingBotStart.start;
+  if (start) pendingBotStart = null;
   joinInFlight = true;
   ['joinBtnVideo','joinBtnChat'].forEach(id=>{ const b=document.getElementById(id); if (b) b.disabled = true; });
   try{
-    const d = await api('/api/join',{method:'POST', body:JSON.stringify({channel: uname ? '@'+uname : String(cid)})});
+    const body = {channel: uname ? '@'+uname : String(cid)};
+    if (start) body.start = start;
+    const d = await api('/api/join',{method:'POST', body:JSON.stringify(body)});
+    if (d.joined) noteChatTypes([d.joined]);
     if (d.joined?.id) joinedIds.add(d.joined.id);
     joinedIds.add(cid);   // 加的是点按钮时那个频道，不是回来时正看着的
     updateJoinButtons();
@@ -456,11 +537,52 @@ async function joinCurrentChannel(){
       return;
     }
     alert('已加入，返回所有频道就能看到它');
-  }catch(e){ alert(e.message); }
+  }catch(e){ alert(e.message); maybeShowUnblock(e.message); }
   finally{
     joinInFlight = false;
     ['joinBtnVideo','joinBtnChat'].forEach(id=>{ const b=document.getElementById(id); if (b) b.disabled = false; });
   }
+}
+// 邀请链接：先预览（标题/人数/是否需审批）弹确认再加入，不误点直加；已加入直接打开
+async function invitePreviewJoin(url){
+  let pv = null;
+  try{ pv = await api('/api/invite-preview',{method:'POST', body:JSON.stringify({url})}); }
+  catch(e){ if (e.status === 401) { await refreshStatus(); return; } /* 预览接口不可用就退到通用确认 */ }
+  if (pv && pv.already) {
+    try{
+      const d = await api('/api/join',{method:'POST', body:JSON.stringify({channel:url})});
+      if (d.joined?.id) { noteChatTypes([d.joined]); joinedIds.add(d.joined.id);
+        if (currentChannelId && currentChannelId !== d.joined.id) pushNavStack();
+        await loadChat(d.joined.id, d.joined.title||pv.title||'', d.joined.username||''); return; }
+    }catch(e){ /* 已加入但打开失败就走下面确认流程 */ }
+  }
+  const title = (pv && pv.title) || '这个频道/群组';
+  const people = pv && pv.participants ? '，' + fmtCount(pv.participants) + ' 人' : '';
+  const need = pv && pv.request_needed ? '\n加入需要管理员审批，提交后等通过。' : '';
+  if (!confirm('加入「' + title + '」' + people + '？' + need)) return;
+  try{
+    const d = await api('/api/join',{method:'POST', body:JSON.stringify({channel:url})});
+    if (d.joined?.id) { noteChatTypes([d.joined]); joinedIds.add(d.joined.id);
+      if (currentChannelId && currentChannelId !== d.joined.id) pushNavStack();
+      await loadChat(d.joined.id, d.joined.title||title, d.joined.username||''); }
+    else { alert('已提交加入申请，等管理员审批'); loadChannels(); }
+  }catch(e){ alert(e.message); }
+}
+function maybeShowUnblock(msg){
+  if (/拉黑|blocked/i.test(String(msg || ''))) {
+    const bar = document.getElementById('unblockBar');
+    if (bar) bar.classList.remove('hidden');
+  }
+}
+async function unblockCurrent(){
+  if (!currentChannelId) return;
+  const cid = currentChannelId, uname = currentChannelUsername;
+  try{
+    await api('/api/unblock',{method:'POST', body:JSON.stringify({channel_id: cid, username: uname || null})});
+    document.getElementById('unblockBar').classList.add('hidden');
+    alert('已解除拉黑，可以发消息了');
+    if (chatTypes[cid] === 'bot') joinCurrentChannel();
+  }catch(e){ alert(e.message); }
 }
 let videoOffset = 0;
 let videoHasMore = false;
@@ -592,12 +714,13 @@ function snapView(){
 }
 function restoreView(sn, title, username){
   if (!sn || !sn.html) return false;
+  clearReply(); hideCmdMenu();
   videoLoadSeq++; chatLoadSeq++; chatSearchSeq++; commentLoadSeq++;   // 快照恢复后，之前在飞的请求回来别盖掉
   const ci = document.getElementById('chatInput'); if (ci) ci.value = chatDrafts[sn.id] || '';
   currentChannelId = sn.id; currentChannelTitle = title || ''; currentChannelUsername = username || '';
   updateJoinButtons(); hideSearchResults();
   if (sn.kind === 'video') {
-    document.getElementById('channelTitle').textContent = title || '频道';
+    document.getElementById('channelTitle').textContent = title || typeCn(chatTypes[sn.id]);
     document.getElementById('videos').innerHTML = sn.html;
     videoOffset = sn.videoOffset; videoHasMore = sn.videoHasMore;
     document.getElementById('loadMoreWrap').classList.toggle('hidden', sn.wrapHidden);
@@ -605,7 +728,7 @@ function restoreView(sn, title, username){
     showView('channelView');
   } else {
     currentChatChannelId = sn.id;
-    document.getElementById('chatTitle').textContent = title || '频道';
+    document.getElementById('chatTitle').textContent = title || typeCn(chatTypes[sn.id]);
     document.getElementById('chatMessages').innerHTML = sn.html;
     document.getElementById('chatLoadMoreWrap').classList.toggle('hidden', sn.wrapHidden);
     const b = document.getElementById('chatLoadMoreBtn'); b.disabled = false; b.textContent = sn.btn;
@@ -793,12 +916,17 @@ document.addEventListener('touchend', e=>{
   if (dx >= 60) edgeSwipeBack();
 }, {passive:true});
 document.addEventListener('touchcancel', ()=>{ edgeSwipeActive = false; edgeSwipeTracking = false; }, {passive:true});
-async function openChannelLink(username, msgId){
+async function openChannelLink(username, msgId, startParam){
   try{
     const d = await api('/api/resolve?username='+encodeURIComponent(username));
     noteChatTypes([d]);
     if (currentChannelId && currentChannelId !== d.id) pushNavStack();
     await loadChat(d.id, d.title||username, d.username||username, msgId ? {around: Number(msgId)} : {});
+    if (startParam) {
+      // 深链 ?start=：机器人直接带参数启动（和 TG 一样），参数不丢
+      if (d.type === 'bot' || /bot$/i.test(username)) { pendingBotStart = {key: username, start: startParam}; joinCurrentChannel(startParam); }
+      else pendingBotStart = {key: username, start: startParam};
+    }
     return true;
   }catch(e){
     // 本页解析失败（私密、用户名不对、请求失败等）也不弹错：是链接就在本页打开，
@@ -824,14 +952,10 @@ async function openTmeLink(url){
   const first = parts[0] || '';
   const openInPage = (link)=>{ location.href = link; };
   try{
-    // 邀请链接：先在本页直接加入并打开；加入失败就本页打开原邀请链接，不弹错。
-    // 注意 /+邀请码 是一整个段（"+xyz"），不是单独的 "+" 再加一段。
+    // 邀请链接：先预览弹确认再加入（误点转发消息里的邀请链接不会直接加进去）；
+    // 已加入的直接打开，不再被踢到 t.me。注意 /+邀请码 是一整个段。
     if (first.startsWith('+') || first === 'joinchat') {
-      try{
-        const d = await api('/api/join',{method:'POST',body:JSON.stringify({channel:u})});
-        if (d.joined?.id) { joinedIds.add(d.joined.id); await loadChat(d.joined.id, d.joined.title||u, d.joined.username||''); }
-        else loadChannels();
-      }catch(e){ openInPage(u); }
+      await invitePreviewJoin(u);
       return;
     }
     // 分享、即时预览：内嵌的目标链接才是用户要去的地方；没有内嵌链接就打开原链接。
@@ -871,10 +995,14 @@ async function openTmeLink(url){
     if (['addstickers', 'addtheme', 'addlist', 'proxy', 'socks', 'setlanguage'].includes(first)) {
       openInPage(u); return;
     }
-    // 用户名、用户名/消息号：走原来的解析打开。?start= 这类机器人参数在本页打开对话时丢掉，
-    // 失败时 openChannelLink 已退到本页打开原链接。
+    // 用户名、用户名/消息号：?start= 参数保留并带给机器人；startapp/startgroup 本页做不了，明说。
     if (first) {
-      await openChannelLink(first, parts[1] && /^\d+$/.test(parts[1]) ? Number(parts[1]) : null);
+      if (parsed.searchParams.get('startapp') !== null || parsed.searchParams.get('startgroup') !== null) {
+        alert('这个链接要在 Telegram 里打开（小程序/拉机器人进群），tgweb 里用不了');
+        return;
+      }
+      await openChannelLink(first, parts[1] && /^\d+$/.test(parts[1]) ? Number(parts[1]) : null,
+        parsed.searchParams.get('start') || '');
       return;
     }
     // 其他任何路径（贴纸、主题、代理、空路径等）：不再判断、不再弹错，直接本页打开原链接。
@@ -902,7 +1030,7 @@ function setChatJumpMode(on){
   if (b) { b.disabled = false; b.textContent = '加载更新的消息'; }
 }
 function chatUrlBase(){
-  return `/api/messages?channel_id=${currentChatChannelId}&limit=30` + (currentChannelUsername ? `&username=${encodeURIComponent(currentChannelUsername)}` : '');
+  return `/api/messages?channel_id=${currentChatChannelId}&limit=30&read=1` + (currentChannelUsername ? `&username=${encodeURIComponent(currentChannelUsername)}` : '');
 }
 async function loadChatAround(msgId){
   if (!msgId || !currentChatChannelId) return false;
@@ -1096,7 +1224,7 @@ async function webLogout(){
   // 本地状态全清：不然轮询退出后还每 3 秒打接口、旧频道数据留在页面上，
   // 换个账号登录，新数据回来前还能看到上一个账号的频道和消息。
   videoLoadSeq++; chatLoadSeq++; chatSearchSeq++; commentLoadSeq++; doSearchSeq++; channelsSeq++;
-  joinedIds = new Set(); chatTypes = {}; navStack = []; chatDrafts = {}; commentDrafts = {};
+  joinedIds = new Set(); chatTypes = {}; chatMeta = {}; navStack = []; chatDrafts = {}; commentDrafts = {}; pendingBotStart = null; replyTarget = null; botCommandsCache = {}; commentDisplayedIds = new Set();
   currentChannelId = null; currentChannelTitle = ''; currentChannelUsername = '';
   currentChatChannelId = null; commentChannelId = null; commentMsgId = null; commentDiscChannelId = null;
   searchResultsCache = []; searchPage = 0; favs = []; favCur = null; favPrev = null;
@@ -1160,8 +1288,8 @@ function renderSearchPage(){
   const hasNext = start + SEARCH_PAGE_SIZE < searchResultsCache.length;
   const hasPrev = searchPage > 0;
   box.innerHTML = `<div style="text-align:right;margin-bottom:6px"><button data-action="close" style="padding:4px 10px;font-size:13px">× 关闭</button></div>` + page.map(r=>
-    `<div class="item search-item" data-id="${r.id}" data-title="${esc(r.title)}" data-username="${esc(r.username||'')}" data-type="${esc(r.type||'channel')}"><b>${linkify(esc(r.title))}</b> ${r.username?`<span class="chat-link">@${esc(r.username)}</span>`:''} <span class="muted">${esc(r.type)}</span><br>
-     <button data-action="join" data-ch="${esc(r.username||r.id)}" ${r.joined?'disabled':''}>${r.joined?'已加入':(r.type==='bot'?'开始':'加入')}</button>
+    `<div class="item search-item" data-id="${r.id}" data-title="${esc(r.title)}" data-username="${esc(r.username||'')}" data-type="${esc(r.type||'channel')}"><b>${linkify(esc(r.title))}</b>${chatBadges(r)} ${r.username?`<span class="chat-link">@${esc(r.username)}</span>`:''} <span class="muted">${typeCn(r.type)}</span><br>
+     <button data-action="join" data-ch="${esc(r.username||r.id)}" ${r.joined && r.type!=='bot' ? 'disabled':''}>${r.type==='bot' ? '开始' : (r.joined?'已加入':'加入')}</button>
      <button data-action="chat">聊天</button>
      <button data-action="video">视频</button></div>`).join('')
     + `<div style="text-align:center;margin:12px 0"><span class="muted">第 ${searchPage + 1} 页，共 ${searchResultsCache.length} 条</span><br>
@@ -1170,13 +1298,20 @@ function renderSearchPage(){
 }
 async function doSearch(){
   const raw = document.getElementById('q').value.trim(); if(!raw) return;
+  // 邀请链接粘进搜索框：直接走预览确认加入，不拿整条链接去搜（必然搜不到）
+  if (/t\.me\/(\+|joinchat\/)/i.test(raw)) {
+    let u = raw; if (!/^https?:\/\//i.test(u)) u = 'https://' + u.replace(/^.*?(t\.me\/)/i, '$1');
+    await invitePreviewJoin(u);
+    return;
+  }
   let q = raw;
   const tm = raw.match(/t\.me\/([A-Za-z0-9_]+)/);
-  if (tm && !raw.includes('/+') && !raw.includes('joinchat')) q = '@' + tm[1];
+  if (tm) q = '@' + tm[1];
   const seq = ++doSearchSeq;
   try{
     const d = await api('/api/search?q='+encodeURIComponent(q));
     if (seq !== doSearchSeq) return;   // 又搜了新的/关了结果，旧结果别盖回来
+    if (d.invite) { await invitePreviewJoin(d.invite); return; }
     searchResultsCache = d.results || [];
     noteChatTypes(searchResultsCache);
     searchPage = 0;
@@ -1186,10 +1321,11 @@ async function doSearch(){
 async function joinChannel(ch){
   try{
     const d = await api('/api/join',{method:'POST',body:JSON.stringify({channel:ch})});
+    if (d.joined) noteChatTypes([d.joined]);
     if (d.joined?.type !== 'bot') alert('已加入：'+(d.joined?.title||ch));
     if (d.joined?.id) { joinedIds.add(d.joined.id); loadChat(d.joined.id, d.joined.title||ch, d.joined.username||''); }
     else loadChannels();
-  }catch(e){ alert(e.message); }
+  }catch(e){ alert(e.message); maybeShowUnblock(e.message); }
 }
 async function loadChannels(){
   const seq = ++channelsSeq;
@@ -1201,7 +1337,7 @@ async function loadChannels(){
     d.channels.forEach(c=>{ if (c.joined !== false) joinedIds.add(c.id); });
     noteChatTypes(d.channels);
     document.getElementById('channels').innerHTML = d.channels.length ? d.channels.map(c=>
-      `<div class="channel-card" data-id="${c.id}" data-title="${esc(c.title)}" data-username="${esc(c.username||'')}" data-type="${esc(c.type||'channel')}"><b>${esc(c.title)}</b>${c.type==='bot'?' <span class="muted">bot</span>':''}<br>
+      `<div class="channel-card" data-id="${c.id}" data-title="${esc(c.title)}" data-username="${esc(c.username||'')}" data-type="${esc(c.type||'channel')}"><b>${esc(c.title)}</b>${chatBadges(c)} <span class="muted">${typeCn(c.type)}</span><br>
        <span class="muted">${c.username?'@'+esc(c.username):''}</span></div>`).join('')
       : '<div class="muted">还没有订阅，先搜索并添加一个。</div>';
   }catch(e){ /* 未登录时 refreshStatus 已处理 */ }
@@ -1766,7 +1902,7 @@ async function loadVideos(channelId, title, username='', opts={}){
   currentChannelUsername = username || '';
   updateJoinButtons();
   hideSearchResults();
-  document.getElementById('channelTitle').textContent = title || '频道';
+  document.getElementById('channelTitle').textContent = title || typeCn(chatTypes[channelId]);
   closePlayer();
   videoOffset = 0; videoHasMore = false;
   document.getElementById('videos').innerHTML = '正在加载…';
@@ -1802,7 +1938,7 @@ async function loadVideoPage(append){
     const grid = document.getElementById('videos');
     if (!append) {
       grid.innerHTML = d.videos.length ? videoCards(d.videos, cid)
-        : '<div class="muted">这个频道最近没有视频（只列视频消息，图片/文字不列）。</div>';
+        : '<div class="muted">这个' + typeCn(chatTypes[cid]) + '最近没有视频（只列视频消息，图片/文字不列）。</div>';
     } else if (d.videos.length) {
       const oldCount = grid.children.length;
       grid.insertAdjacentHTML('beforeend', videoCards(d.videos, cid));
@@ -1843,7 +1979,8 @@ let chatMsgHash = {};
 let chatNewestId = 0;
 let chatUnreadCount = 0;
 function msgHash(m){
-  return JSON.stringify([m.text||'', m.kind||'', m.buttons||[], m.duration||null, m.filename||'', m.size||null]);
+  return JSON.stringify([m.text||'', m.kind||'', m.buttons||[], m.duration||null, m.filename||'', m.size||null,
+    m.action_text||'', m.pinned||false, m.edit_date||'', m.views||0, m.grouped_id||'', m.spoiler||false]);
 }
 function hideChatNewMsgBar(){
   const b = document.getElementById('chatNewMsgBar');
@@ -1890,10 +2027,17 @@ function chatListHtml(messages, skipFirstDate, channelId, usernameOverride){
   const cid = channelId || currentChatChannelId;
   let html = '';
   let lastDate = skipFirstDate || null;
+  // 相册（grouped_id 相同且相邻）拼成一个气泡，不拆成一串
+  const groups = [];
   messages.forEach(m=>{
-    const k = chatDateKey(m.date);
+    const last = groups[groups.length - 1];
+    if (m.grouped_id && last && last[0].grouped_id === m.grouped_id && !m.action_text) last.push(m);
+    else groups.push([m]);
+  });
+  groups.forEach(g=>{
+    const k = chatDateKey(g[0].date);
     if (k && k !== lastDate) { html += chatDateSepHtml(k); lastDate = k; }
-    html += chatBubble(m, cid, usernameOverride);
+    html += g.length > 1 ? chatAlbumBubble(g, cid, usernameOverride) : chatBubble(g[0], cid, usernameOverride);
   });
   return html;
 }
@@ -1918,31 +2062,97 @@ function firstLinkInText(t){
   if (/^t\.me\//i.test(core)) core = 'https://' + core;
   return core;
 }
-function chatBubble(m, channelId, usernameOverride){
-  // 评论页传 usernameOverride=''：头像/图片地址不带原频道用户名，
-  // 后端按讨论组 id 用 PeerChannel 兜底解析，带原频道用户名反而会解析到原频道，拿错消息。
-  const uname = usernameOverride !== undefined ? usernameOverride : currentChannelUsername;
+// 带 entities 的文本渲染：隐藏链接/@提及按实体切（offset 是 UTF-16，JS 字符串正好对得上）；
+// 没有 entities 就走原来的 linkify。实体重叠/越界的跳过，不崩。
+function renderText(m){
+  const text = String(m.text || '');
+  const ents = Array.isArray(m.entities) ? m.entities.filter(e=>e && e.offset >= 0 && e.length > 0 && e.offset + e.length <= text.length)
+    .sort((a,b)=>a.offset - b.offset) : [];
+  if (!ents.length) return linkify(esc(text)).replace(/\n/g,'<br>');
+  let out = '', pos = 0;
+  ents.forEach(e=>{
+    if (e.offset < pos) return;   // 重叠的后一个跳过
+    out += linkify(esc(text.slice(pos, e.offset)));
+    const seg = text.slice(e.offset, e.offset + e.length);
+    if (e.url && /^https?:\/\//.test(e.url)) {
+      out += isTmeUrl(e.url)
+        ? `<a class="chat-link" data-url="${esc(e.url)}" onclick="event.stopPropagation();openTmeLink(this.dataset.url)">${esc(seg)}</a>`
+        : `<a href="${esc(e.url)}">${esc(seg)}</a>`;
+    } else if (e.username || e.user_id || e.type === 'mention' || e.type === 'mention_name') {
+      const uname = e.username || (seg.startsWith('@') ? seg.slice(1) : '');
+      out += uname
+        ? `<a class="chat-link" onclick="event.stopPropagation();openChannelLink('${esc(uname)}')">${esc(seg)}</a>`
+        : `<a class="chat-link" onclick="event.stopPropagation();alert('这个用户没有用户名，tgweb 里打不开')">${esc(seg)}</a>`;
+    } else {
+      out += esc(seg);
+    }
+    pos = e.offset + e.length;
+  });
+  out += linkify(esc(text.slice(pos)));
+  return out.replace(/\n/g,'<br>');
+}
+function spoilerWrap(html, m){
+  if (!m.spoiler) return html;
+  return `<div class="spoiler-wrap" title="点击显示"><div class="spoiler" onclick="this.classList.remove('spoiler')">${html}</div></div>`;
+}
+// 一条消息的正文（文字+媒体+按钮+评论入口）；相册拼组时复用，opts 可跳过文字/按钮
+function msgBodyHtml(m, channelId, uname, opts){
+  opts = opts || {};
   const unameQ = uname ? `?username=${encodeURIComponent(uname)}` : '';
   let body = '';
-  if (m.text) body += `<div>${linkify(esc(m.text)).replace(/\n/g,'<br>')}</div>`;
-  if (m.kind === 'photo') {
+  if (!opts.skipText && m.text) body += `<div>${renderText(m)}</div>`;
+  if (!opts.skipText && m.text_truncated) body += '<div class="muted" style="font-size:12px">（内容太长，已截断）</div>';
+  // 特殊媒体的文本字段后端命名不一，容错取几个常见名
+  const mediaText = m.media_text || m.poll_text || m.invoice_text || m.description || '';
+  if (m.kind === 'photo' || m.kind === 'sticker') {
     const photoLink = firstLinkInText(m.text || '');
     const photoClick = photoLink
       ? (isTmeUrl(photoLink)
         ? ` style="cursor:pointer" data-url="${esc(photoLink)}" onclick="openTmeLink(this.dataset.url)"`
         : ` style="cursor:pointer" data-url="${esc(photoLink)}" onclick="location.href=this.dataset.url"`)
       : '';
-    body += `<img src="${WEB_BASE}/photo/${channelId}/${m.msg_id}${unameQ}"${m.pw && m.ph ? ` width="${m.pw}" height="${m.ph}"` : ''} loading="lazy" alt=""${photoClick}>`;
+    body += spoilerWrap(`<img src="${WEB_BASE}/photo/${channelId}/${m.msg_id}${unameQ}"${m.pw && m.ph ? ` width="${m.pw}" height="${m.ph}"` : ''} loading="lazy" alt="${m.kind === 'sticker' ? '贴纸' : ''}"${photoClick} onerror="this.outerHTML='<div class=muted>[${m.kind === 'sticker' ? '贴纸' : '图片'}]</div>'">`, m);
   }
-  if (m.kind === 'video') {
+  if (m.kind === 'video' || m.kind === 'video_note') {
     const thumb = m.has_thumb
       ? `<img src="${WEB_BASE}/thumb/${channelId}/${m.msg_id}${unameQ}" loading="lazy" alt="" onerror="this.parentElement.innerHTML='<div class=thumb-placeholder>▶</div>'">`
       : `<div class="thumb-placeholder">▶</div>`;
-    body += `<div class="chat-thumb" onclick="playVideo(${channelId},${m.msg_id},${JSON.stringify(uname || '')})">${thumb}<span class="dur">${fmtDur(m.duration)}</span></div><button onclick="playVideo(${channelId},${m.msg_id},${JSON.stringify(uname || '')})" style="margin-top:6px;padding:6px 12px;font-size:13px">播放视频</button>`;
+    body += spoilerWrap(`<div class="chat-thumb" onclick="playVideo(${channelId},${m.msg_id},${JSON.stringify(uname || '')})">${thumb}<span class="dur">${fmtDur(m.duration)}</span></div>`, m)
+      + `<button onclick="playVideo(${channelId},${m.msg_id},${JSON.stringify(uname || '')})" style="margin-top:6px;padding:6px 12px;font-size:13px">播放视频</button>`;
   }
-  if (m.kind === 'document') body += `<div class="muted">[文件] ${esc(m.filename || '')} ${fmtSize(m.size)}</div>`;
-  if (!body) body = '<div class="muted">[这条消息没有文字]</div>';
-  if (m.buttons && m.buttons.length) {
+  if (m.kind === 'audio' || m.kind === 'voice') {
+    body += `<div class="muted">[${m.kind === 'voice' ? '语音' : '音频'}] ${esc(m.filename || '')} ${m.duration ? fmtDur(m.duration) : ''} ${fmtSize(m.size)}</div>`
+      + `<audio controls preload="none" src="${WEB_BASE}/stream/${channelId}/${m.msg_id}${unameQ}"></audio>`;
+  }
+  if (m.kind === 'document' || m.kind === 'animation' || m.kind === 'file') {
+    body += `<div class="muted">[文件] ${esc(m.filename || '')} ${fmtSize(m.size)}</div>`
+      + `<a class="dl-btn" href="${WEB_BASE}/stream/${channelId}/${m.msg_id}${unameQ}" download>⬇ 下载</a>`;
+  }
+  if (m.kind === 'poll') {
+    const q = m.poll_question || m.question || mediaText;
+    if (q && q !== m.text) body += `<div>📊 ${esc(q)}</div>`;
+    const optsArr = m.poll_options || m.options || [];
+    if (Array.isArray(optsArr) && optsArr.length) {
+      body += '<div class="muted">' + optsArr.map(o=>{
+        const t = typeof o === 'string' ? o : (o.text || o.option || '');
+        const v = (o && o.votes != null) ? ' · ' + fmtCount(o.votes) + ' 票' : '';
+        return '· ' + esc(t) + v;
+      }).join('<br>') + '</div>';
+    }
+    if (!q && !optsArr.length && !m.text) body += '<div class="muted">[投票]</div>';
+  }
+  if (m.kind === 'invoice') {
+    const t = m.invoice_title || m.title || mediaText;
+    const amt = m.invoice_amount || m.amount || '';
+    body += `<div>🧾 ${esc(t || '发票')}${amt ? ' · ' + esc(amt) : ''}</div><div class="muted">支付要在 Telegram 里完成</div>`;
+  }
+  if (['contact','location','dice','game','webpage','venue'].includes(m.kind)) {
+    const label = {contact:'联系人', location:'位置', dice:'骰子', game:'游戏', webpage:'网页预览', venue:'地点'}[m.kind];
+    if (mediaText && mediaText !== m.text) body += `<div>[${label}] ${esc(mediaText)}</div>`;
+    else if (!m.text) body += `<div class="muted">[${label}]</div>`;
+  }
+  if (!body && !opts.skipText) body = '<div class="muted">[这条消息没有文字]</div>';
+  if (!opts.skipButtons && m.buttons && m.buttons.length) {
     kbCache[channelId + ":" + m.msg_id] = m.buttons;
     const kbKeys = Object.keys(kbCache);
     if (kbKeys.length > 200) kbKeys.slice(0, kbKeys.length - 200).forEach(k=>delete kbCache[k]);   // 限容防只增不减
@@ -1953,22 +2163,109 @@ function chatBubble(m, channelId, usernameOverride){
         if (isTmeUrl(b.url)) return `<a class="kb-btn" data-url="${esc(b.url)}" onclick="openTmeLink(this.dataset.url)">${esc(b.text)}</a>`;
         return `<a class="kb-btn" href="${esc(b.url)}">${esc(b.text)}</a>`;
       }
+      // reply/webview/game/buy/switch/callback 都走 clickInlineBtn 按类型分发
       return `<button class="kb-btn" onclick="clickInlineBtn(${channelId},${m.msg_id},${ri},${ci})">${esc(b.text)}</button>`;
     }).join('') + `</div>`).join('') + `</div>`;
   }
-  if (m.has_comments) {
+  // 群组里带回复串的消息不是频道评论，别出假评论按钮（后端 has_comments 也已按广播频道给）
+  if (!opts.skipComments && m.has_comments && chatTypes[channelId] !== 'chat') {
     body += `<div style="margin-top:8px"><button onclick="openComments(${channelId},${m.msg_id})" style="padding:6px 12px;font-size:13px">💬 查看评论${m.replies ? ' (' + m.replies + ')' : ''}</button></div>`;
   }
+  return body;
+}
+function msgMetaHtml(m){
+  const parts = [];
+  if (m.pinned) parts.push('📌 置顶');
+  if (m.post_author) parts.push('✍ ' + esc(m.post_author));
+  if (m.views) parts.push('👁 ' + fmtCount(m.views));
+  if (m.forwards) parts.push('↗ ' + fmtCount(m.forwards));
+  if (m.edit_date) parts.push('已编辑');
+  if (m.via_bot) parts.push('via @' + esc(String(m.via_bot).replace(/^@/,'')));
+  const topic = m.topic_title || (m.reply_to_top_id ? ('话题 #' + m.reply_to_top_id) : '');
+  if (topic) parts.push('🧵 ' + esc(topic));
+  let fwd = '';
+  if (m.fwd_from) {
+    const f = m.fwd_from;
+    if (typeof f === 'string') fwd = '转发自 ' + esc(f);
+    else if (f.username) fwd = `转发自 <a class="chat-link" onclick="event.stopPropagation();openChannelLink('${esc(f.username)}')">${esc(f.title || ('@' + f.username))}</a>`;
+    else if (f.title) fwd = '转发自 ' + esc(f.title);
+  }
+  if (fwd) parts.unshift(fwd);
+  return parts.length ? `<div class="chat-meta-line">${parts.join(' · ')}</div>` : '';
+}
+function quoteHtml(m){
+  if (!m.reply_to || !m.reply_to.msg_id) return '';
+  const q = m.reply_to.quote || m.reply_to.text || '';
+  return `<div class="chat-quote" onclick="jumpToChatMessage(${m.reply_to.msg_id})">↩ ${esc(q ? String(q).slice(0,80) : ('回复 #' + m.reply_to.msg_id))}</div>`;
+}
+function chatBubble(m, channelId, usernameOverride){
+  // 评论页传 usernameOverride=''：头像/图片地址不带原频道用户名，
+  // 后端按讨论组 id 用 PeerChannel 兜底解析，带原频道用户名反而会解析到原频道，拿错消息。
+  const uname = usernameOverride !== undefined ? usernameOverride : currentChannelUsername;
+  const unameQ = uname ? `?username=${encodeURIComponent(uname)}` : '';
+  // 服务消息（加入/退出/改名/置顶/直播）：居中灰字，不占气泡
+  if (m.action_text || m.kind === 'service') {
+    return `<div class="chat-msg chat-action" data-msg-id="${m.msg_id}" data-date="${chatDateKey(m.date)}"><span>${esc(m.action_text || '系统消息')}</span></div>`;
+  }
+  const body = quoteHtml(m) + msgBodyHtml(m, channelId, uname);
   const isOwn = !!m.out;
-  const showSender = !isOwn && m.sender_is_user && m.sender_name;
+  // 匿名管理员/关联频道消息 sender 是群/频道本身也要显示名字；广播频道自己帖子的 sender 是频道名，不重复显示
+  const showSender = !isOwn && m.sender_name && (m.sender_is_user || chatTypes[channelId] === 'chat' || m.sender_name !== currentChannelTitle);
   const color = senderColor(m.sender_id);
   const initial = showSender ? esc(String(m.sender_name).trim().charAt(0).toUpperCase() || '?') : '?';
   const avatar = showSender
     ? `<div class="chat-avatar" style="background:${color}"><span>${initial}</span><img src="${WEB_BASE}/avatar/${channelId}/${m.msg_id}${unameQ}" loading="lazy" alt="" onerror="this.style.display='none'"></div>`
     : '';
   const nameHtml = showSender ? `<div class="chat-sender" style="color:${color}">${esc(m.sender_name)}</div>` : '';
-  const timeHtml = `<div class="chat-time">${chatTimeStr(m.date)}</div>`;
-  return `<div class="chat-msg${isOwn ? ' own' : ''}" data-msg-id="${m.msg_id}" data-date="${chatDateKey(m.date)}">${avatar}<div class="chat-bubble">${nameHtml}${body}${timeHtml}</div></div>`;
+  const replyBtn = (channelId === currentChatChannelId && !document.getElementById('chatView').classList.contains('hidden'))
+    ? `<button class="reply-btn" title="回复" onclick="startReply(${m.msg_id})">↩ 回复</button>` : '';
+  const timeHtml = `<div class="chat-time">${replyBtn}${chatTimeStr(m.date)}</div>`;
+  return `<div class="chat-msg${isOwn ? ' own' : ''}" data-msg-id="${m.msg_id}" data-date="${chatDateKey(m.date)}">${avatar}<div class="chat-bubble">${nameHtml}${body}${msgMetaHtml(m)}${timeHtml}</div></div>`;
+}
+// 相册：同组多条拼一个气泡，说明文字只出现一次，按钮/评论取组里有的那条
+function chatAlbumBubble(list, channelId, usernameOverride){
+  const uname = usernameOverride !== undefined ? usernameOverride : currentChannelUsername;
+  const unameQ = uname ? `?username=${encodeURIComponent(uname)}` : '';
+  const first = list[0];
+  let body = quoteHtml(first);
+  let textDone = false;
+  list.forEach(m=>{
+    body += msgBodyHtml(m, channelId, uname, {skipText: textDone && !m.text ? false : textDone, skipButtons: true, skipComments: true});
+    if (m.text) textDone = true;
+  });
+  const withBtn = list.find(m=>m.buttons && m.buttons.length);
+  if (withBtn) body += msgBodyHtml(withBtn, channelId, uname, {skipText: true, skipComments: true}).replace(/^<div class="muted">\[这条消息没有文字\]<\/div>/, '');
+  const withComments = list.find(m=>m.has_comments);
+  if (withComments && chatTypes[channelId] !== 'chat') {
+    body += `<div style="margin-top:8px"><button onclick="openComments(${channelId},${withComments.msg_id})" style="padding:6px 12px;font-size:13px">💬 查看评论${withComments.replies ? ' (' + withComments.replies + ')' : ''}</button></div>`;
+  }
+  const isOwn = !!first.out;
+  const showSender = !isOwn && first.sender_name && (first.sender_is_user || chatTypes[channelId] === 'chat' || first.sender_name !== currentChannelTitle);
+  const color = senderColor(first.sender_id);
+  const initial = showSender ? esc(String(first.sender_name).trim().charAt(0).toUpperCase() || '?') : '?';
+  const avatar = showSender
+    ? `<div class="chat-avatar" style="background:${color}"><span>${initial}</span><img src="${WEB_BASE}/avatar/${channelId}/${first.msg_id}${unameQ}" loading="lazy" alt="" onerror="this.style.display='none'"></div>`
+    : '';
+  const nameHtml = showSender ? `<div class="chat-sender" style="color:${color}">${esc(first.sender_name)}</div>` : '';
+  const replyBtn = (channelId === currentChatChannelId && !document.getElementById('chatView').classList.contains('hidden'))
+    ? `<button class="reply-btn" title="回复" onclick="startReply(${first.msg_id})">↩ 回复</button>` : '';
+  const timeHtml = `<div class="chat-time">${replyBtn}${chatTimeStr(first.date)}</div>`;
+  const ids = list.map(m=>m.msg_id).join(',');
+  return `<div class="chat-msg${isOwn ? ' own' : ''}" data-msg-id="${first.msg_id}" data-msg-ids="${ids}" data-date="${chatDateKey(first.date)}">${avatar}<div class="chat-bubble">${nameHtml}${body}${msgMetaHtml(first)}${timeHtml}</div></div>`;
+}
+function startReply(msgId){
+  const el = document.querySelector(`.chat-msg[data-msg-id="${msgId}"]`);
+  const txt = el ? el.textContent.trim().replace(/\s+/g,' ').slice(0,60) : '';
+  replyTarget = {msg_id: msgId, text: txt};
+  const bar = document.getElementById('replyBar');
+  document.getElementById('replyBarText').textContent = '回复：' + (txt || ('#' + msgId));
+  bar.classList.remove('hidden');
+  document.getElementById('chatInput').focus();
+}
+function clearReply(){
+  replyTarget = null;
+  const bar = document.getElementById('replyBar');
+  if (bar) bar.classList.add('hidden');
 }
 async function loadChat(channelId, title, username='', opts={}){
   chatSearchSeq++;   // 旧频道的搜索响应别盖到新频道
@@ -1977,9 +2274,11 @@ async function loadChat(channelId, title, username='', opts={}){
   currentChannelId = channelId;
   currentChannelTitle = title || '';
   currentChannelUsername = username || '';
+  clearReply(); hideCmdMenu();
+  document.getElementById('unblockBar').classList.add('hidden');
   updateJoinButtons();
   hideSearchResults();
-  document.getElementById('chatTitle').textContent = title || '频道';
+  document.getElementById('chatTitle').textContent = title || typeCn(chatTypes[channelId]);
   document.getElementById('chatMessages').innerHTML = '正在加载…';
   document.getElementById('chatLoadMoreWrap').classList.add('hidden');
   chatSearching = false; chatSearchQ = ''; chatSearchOffset = 0; chatSearchHasMore = false;
@@ -2002,15 +2301,16 @@ async function loadChatPage(appendOlder){
   const btn = document.getElementById('chatLoadMoreBtn');
   if (appendOlder) { btn.disabled = true; btn.textContent = '正在加载…'; }
   try{
-    const d = await api(`/api/messages?channel_id=${cid}&limit=30&offset_id=${off}` + (uname ? `&username=${encodeURIComponent(uname)}` : ''));
+    const d = await api(`/api/messages?channel_id=${cid}&limit=30&offset_id=${off}` + (appendOlder ? '' : '&read=1') + (uname ? `&username=${encodeURIComponent(uname)}` : ''));
     if (seq !== chatLoadSeq || cid !== currentChatChannelId) return;
     const box = document.getElementById('chatMessages');
     const chronological = [...d.messages].reverse();
     if (!appendOlder) {
+      const botLike = chatTypes[cid] === 'bot' || /bot$/i.test(uname || '');
       box.innerHTML = d.messages.length ? chatListHtml(chronological, null, cid, uname)
-        : (chatTypes[cid] === 'bot'
+        : (botLike
             ? '<div class="muted">还没和这个机器人聊过。<button onclick="joinCurrentChannel()" style="margin-left:6px;padding:4px 12px">开始</button>（发送 /start）</div>'
-            : '<div class="muted">这个频道还没有消息。</div>');
+            : '<div class="muted">这个' + typeCn(chatTypes[cid]) + '还没有消息。</div>');
       chatDisplayedIds = new Set(chronological.map(m=>m.msg_id));
       chatMsgHash = {};
       chronological.forEach(m=>{ chatMsgHash[m.msg_id] = msgHash(m); });
@@ -2071,7 +2371,7 @@ async function pollNewChatMessages(){
   const cid = currentChatChannelId, uname = currentChannelUsername;
   pollInFlight = true;
   try{
-    const d = await api(`/api/messages?channel_id=${cid}&limit=30&offset_id=0` + (uname ? `&username=${encodeURIComponent(uname)}` : ''));
+    const d = await api(`/api/messages?channel_id=${cid}&limit=50&offset_id=0&read=1` + (uname ? `&username=${encodeURIComponent(uname)}` : ''));
     if (cid !== currentChatChannelId || chatSearching) return;   // 切频道/开始搜索了，旧消息别贴进来
     const chronological = [...d.messages].reverse();
     // 先处理改过的消息：id 已显示但文字/按钮变了，原地换掉，不滚动，不重复
@@ -2082,6 +2382,17 @@ async function pollNewChatMessages(){
         chatMsgHash[m.msg_id] = msgHash(m);
       }
     });
+    // 已删除的消息从页面移除：最新一页范围内的已显示消息不在返回里就是被删了
+    if (!chatJumpMode && chronological.length) {
+      const latestIds = new Set(chronological.map(m=>m.msg_id));
+      const minLatest = Math.min(...latestIds);
+      document.querySelectorAll('#chatMessages .chat-msg[data-msg-id]').forEach(el=>{
+        const id = Number(el.dataset.msgId);
+        if (id >= minLatest && !latestIds.has(id)) {
+          el.remove(); chatDisplayedIds.delete(id); delete chatMsgHash[id];
+        }
+      });
+    }
     const fresh = chronological.filter(m=>!chatDisplayedIds.has(m.msg_id));
     if (!fresh.length) return;
     if (chatJumpMode) return;   // 正在看跳过去的老消息：中间还隔着没加载的，新消息不往底下贴（点“回到最新”再看）
@@ -2107,7 +2418,8 @@ async function pollNewChatMessages(){
       hideChatNewMsgBar();
       window.scrollTo({top: document.body.scrollHeight, behavior:'smooth'});
     } else {
-      chatUnreadCount += fresh.length;
+      chatUnreadCount += fresh.filter(m=>!m.action_text && m.kind !== 'service').length;   // 服务消息不算新消息提醒
+      if (!chatUnreadCount) return;
       const bar = document.getElementById('chatNewMsgBar');
       if (bar) {
         bar.classList.remove('hidden');
@@ -2191,18 +2503,23 @@ document.getElementById('chatSearchInput').addEventListener('keydown', e=>{ if(e
 // 修法：发送中加锁 + 按钮禁用 + 先清空输入框（失败再把原文恢复），
 // 返回后先查 chatDisplayedIds，轮询已经显示过的就不重复追加。
 let chatSending = false;
-async function sendChatMessage(){
+async function sendChatMessage(textOverride){
   if (chatSending) return;
   const input = document.getElementById('chatInput');
   const btn = document.getElementById('chatSendBtn');
-  const text = input.value.trim();
+  const text = (textOverride !== undefined ? String(textOverride) : input.value).trim();
   if (!text) return;
+  if (text.length > 4096) { alert('消息太长了：' + text.length + ' 字，Telegram 上限 4096 字，请删减后再发'); return; }
   const cid = currentChatChannelId, uname = currentChannelUsername;
+  const replyTo = textOverride === undefined && replyTarget ? replyTarget.msg_id : null;
   chatSending = true;
   if (btn) btn.disabled = true;
-  input.value = ''; delete chatDrafts[cid];
+  if (textOverride === undefined) { input.value = ''; delete chatDrafts[cid]; clearReply(); }
+  hideCmdMenu();
   try{
-    const d = await api('/api/send',{method:'POST', body:JSON.stringify({channel_id: cid, text, username: uname || null})});
+    const sendBody = {channel_id: cid, text, username: uname || null};
+    if (replyTo) sendBody.reply_to = replyTo;
+    const d = await api('/api/send',{method:'POST', body:JSON.stringify(sendBody)});
     if (cid !== currentChatChannelId) return;   // 切走了：消息已发，别渲染进新频道
     if (chatJumpMode) { await backToLatestChat(); return; }   // 在看老消息时发了消息：回到最新，能看到自己发的和回复
     const box = document.getElementById('chatMessages');
@@ -2222,15 +2539,43 @@ async function sendChatMessage(){
     box.insertAdjacentHTML('beforeend', chatListHtml([d.message], lastDate, cid, uname));
     input.scrollIntoView({behavior:'smooth', block:'end'});
   }catch(e){
-    if (cid === currentChatChannelId) input.value = text; else chatDrafts[cid] = text;   // 失败恢复原文，但别覆盖新频道正在打的字
-    alert(e.message);
+    if (textOverride === undefined) { if (cid === currentChatChannelId) input.value = text; else chatDrafts[cid] = text; }   // 失败恢复原文，但别覆盖新频道正在打的字
+    alert(e.message); maybeShowUnblock(e.message);
   }finally{
     chatSending = false;
     if (btn) btn.disabled = false;
   }
 }
 document.getElementById('chatInput').addEventListener('keydown', e=>{ if(e.key==='Enter'){ e.preventDefault(); sendChatMessage(); } });
-document.getElementById('chatInput').addEventListener('input', e=>{ if (currentChatChannelId) chatDrafts[currentChatChannelId] = e.target.value; });
+document.getElementById('chatInput').addEventListener('input', e=>{
+  if (currentChatChannelId) chatDrafts[currentChatChannelId] = e.target.value;
+  updateCmdMenu(e.target.value);
+});
+// 机器人命令菜单：输入 / 时弹出命令列表，点选填进输入框
+function hideCmdMenu(){ const m = document.getElementById('cmdMenu'); if (m) m.classList.add('hidden'); }
+async function updateCmdMenu(val){
+  const menu = document.getElementById('cmdMenu');
+  const cid = currentChatChannelId;
+  if (!menu || !cid || chatTypes[cid] !== 'bot' || !/^\/[A-Za-z0-9_]*$/.test(val || '')) { hideCmdMenu(); return; }
+  if (!botCommandsCache[cid]) {
+    try{
+      const d = await api(`/api/bot-commands?channel_id=${cid}` + (currentChannelUsername ? `&username=${encodeURIComponent(currentChannelUsername)}` : ''));
+      botCommandsCache[cid] = d.commands || [];
+    }catch(e){ botCommandsCache[cid] = []; }
+    if (cid !== currentChatChannelId) return;
+  }
+  const prefix = val.slice(1).toLowerCase();
+  const list = botCommandsCache[cid].filter(c=>String(c.command || '').toLowerCase().startsWith(prefix));
+  if (!list.length) { hideCmdMenu(); return; }
+  menu.innerHTML = list.map(c=>`<button onclick="pickBotCommand('${esc(String(c.command || '').replace(/^\//,''))}')">/${esc(String(c.command || '').replace(/^\//,''))}<span class="cmd-desc">${esc(c.description || '')}</span></button>`).join('');
+  menu.classList.remove('hidden');
+}
+function pickBotCommand(cmd){
+  const inp = document.getElementById('chatInput');
+  inp.value = '/' + cmd + ' ';
+  if (currentChatChannelId) chatDrafts[currentChatChannelId] = inp.value;
+  hideCmdMenu(); inp.focus();
+}
 
 // 评论页：原帖在频道，评论在讨论组，后端按原帖找到讨论组再按回复取评论。
 // 评论本身也是消息，所以直接复用聊天页的气泡（头像、名字、时间、图片、视频、按钮都在），
@@ -2249,6 +2594,7 @@ async function openComments(channelId, msgId){
   const commentInp = document.getElementById('commentInput');
   if (commentInp) commentInp.value = commentDrafts[channelId + ':' + msgId] || '';
   commentDiscChannelId = null;
+  commentDisplayedIds = new Set();
   commentOldestId = 0;
   commentHasMore = false;
   commentSnap = (!document.getElementById('chatView').classList.contains('hidden') || !document.getElementById('channelView').classList.contains('hidden')) && currentChannelId ? snapView() : null;
@@ -2281,6 +2627,8 @@ function backFromComments(){
   backFromCommentsDirect();
 }
 let commentLoading = false;
+let commentDisplayedIds = new Set();
+let commentPollInFlight = false;
 async function loadCommentPage(appendOlder){
   const seq = ++commentLoadSeq, cid = commentChannelId, mid = commentMsgId, uname = currentChannelUsername, off = commentOldestId;
   commentLoading = true;
@@ -2292,6 +2640,7 @@ async function loadCommentPage(appendOlder){
     if (seq !== commentLoadSeq || cid !== commentChannelId || mid !== commentMsgId) return;   // 切帖了，旧评论别渲染进来
     commentDiscChannelId = d.discussion_channel_id || cid;
     const chronological = [...d.messages].reverse();
+    chronological.forEach(m=>commentDisplayedIds.add(m.msg_id));
     if (!appendOlder) {
       box.innerHTML = d.messages.length ? chatListHtml(chronological, null, commentDiscChannelId, '') : '<div class="muted">这个帖子还没有评论。</div>';
       window.scrollTo({top:document.body.scrollHeight, behavior:'auto'});
@@ -2317,6 +2666,43 @@ async function loadCommentPage(appendOlder){
   if (seq === commentLoadSeq) commentLoading = false;
 }
 async function loadOlderComments(){ await loadCommentPage(true); }
+// 评论页轮询：新评论自动出现、删掉的移除，不用退出重进
+async function pollNewComments(){
+  if (commentPollInFlight || !commentChannelId || !commentMsgId) return;
+  const gate = document.getElementById('gate');
+  if (gate && !gate.classList.contains('hidden')) return;
+  const cv = document.getElementById('commentsView');
+  if (!cv || cv.classList.contains('hidden') || document.hidden) return;
+  const pm = document.getElementById('playerModal');
+  if (pm && !pm.classList.contains('hidden')) return;
+  const cid = commentChannelId, mid = commentMsgId, uname = currentChannelUsername;
+  commentPollInFlight = true;
+  try{
+    const d = await api(`/api/comments?channel_id=${cid}&msg_id=${mid}&limit=30&offset_id=0` + (uname ? `&username=${encodeURIComponent(uname)}` : ''));
+    if (cid !== commentChannelId || mid !== commentMsgId) return;
+    commentDiscChannelId = d.discussion_channel_id || commentDiscChannelId || cid;
+    const chronological = [...(d.messages || [])].reverse();
+    if (chronological.length) {
+      const latestIds = new Set(chronological.map(m=>m.msg_id));
+      const minLatest = Math.min(...latestIds);
+      document.querySelectorAll('#commentMessages .chat-msg[data-msg-id]').forEach(el=>{
+        const id = Number(el.dataset.msgId);
+        if (id >= minLatest && !latestIds.has(id)) { el.remove(); commentDisplayedIds.delete(id); }
+      });
+    }
+    const fresh = chronological.filter(m=>!commentDisplayedIds.has(m.msg_id));
+    if (!fresh.length) return;
+    fresh.forEach(m=>commentDisplayedIds.add(m.msg_id));
+    const box = document.getElementById('commentMessages');
+    if (box.textContent.includes('还没有评论')) box.innerHTML = '';
+    const lastMsgEl = box.querySelector('.chat-msg:last-child');
+    const nearBottom = (window.innerHeight + window.scrollY) >= (document.body.scrollHeight - 300);
+    box.insertAdjacentHTML('beforeend', chatListHtml(fresh, lastMsgEl ? lastMsgEl.dataset.date : null, commentDiscChannelId, ''));
+    if (nearBottom) window.scrollTo({top: document.body.scrollHeight, behavior:'smooth'});
+  }catch(e){ /* 静默，下一次再查 */ }
+  finally{ commentPollInFlight = false; }
+}
+setInterval(pollNewComments, 5000);
 // 评论发送和上面是同一个毛病：没有防重，请求没回来前再点一次就真发两条。
 // 同样加锁 + 禁用按钮 + 先清空输入框，失败恢复原文。
 let commentSending = false;
@@ -2326,6 +2712,7 @@ async function sendComment(){
   const btn = document.getElementById('commentSendBtn');
   const text = input.value.trim();
   if (!text) return;
+  if (text.length > 4096) { alert('评论太长了：' + text.length + ' 字，Telegram 上限 4096 字，请删减后再发'); return; }
   const cid = commentChannelId, mid = commentMsgId, uname = currentChannelUsername;
   commentSending = true;
   if (btn) btn.disabled = true;
@@ -2336,6 +2723,7 @@ async function sendComment(){
     const box = document.getElementById('commentMessages');
     if (box.textContent.includes('还没有评论')) box.innerHTML = '';
     commentDiscChannelId = d.discussion_channel_id || commentDiscChannelId || cid;
+    if (d.message && d.message.msg_id) commentDisplayedIds.add(d.message.msg_id);
     const lastMsgEl = box.querySelector('.chat-msg:last-child');
     const lastDate = lastMsgEl ? lastMsgEl.dataset.date : null;
     box.insertAdjacentHTML('beforeend', chatListHtml([d.message], lastDate, commentDiscChannelId, ''));
@@ -2352,18 +2740,46 @@ document.getElementById('commentInput').addEventListener('keydown', e=>{ if(e.ke
 document.getElementById('commentInput').addEventListener('input', e=>{ if (commentChannelId) commentDrafts[commentChannelId + ':' + commentMsgId] = e.target.value; });
 
 let kbCache = {};
+let callbackInFlight = new Set();
 async function clickInlineBtn(channelId, msgId, row, col){
   const btn = (kbCache[channelId + ':' + msgId] || [])[row] ? kbCache[channelId + ':' + msgId][row][col] : null;
-  if (!btn) return;
-  if (btn.type === 'switch' && btn.query) {
-    const inp = document.getElementById('chatSearchInput');
-    if (inp) { inp.value = btn.query; searchChatMessages(); }
-    return;
+  // kbCache 被淘汰（超 200 条）时 btn 为空：不装死，兜底走 callback 接口（后端按行列校验）
+  if (btn) {
+    if (btn.type === 'reply') {
+      // 回复键盘：点按钮 = 发送按钮文字（走正常发送，带防重/草稿逻辑）
+      if (channelId !== currentChatChannelId) { alert('先打开这个对话再点'); return; }
+      sendChatMessage(btn.text || '');
+      return;
+    }
+    if (btn.type === 'webview' || btn.type === 'game' || btn.type === 'buy') {
+      alert('这个按钮要在 Telegram 里打开（小程序/游戏/支付），tgweb 里用不了');
+      return;
+    }
+    if (btn.type === 'switch' || btn.type === 'switch_inline') {
+      // switch_inline 是选聊天插入 @机器人 查询：tgweb 没有 inline 查询，把 @bot query 填进输入框让用户改
+      const uname = btn.username || currentChannelUsername || '';
+      const inp = document.getElementById('chatInput');
+      if (inp && uname) {
+        inp.value = '@' + uname.replace(/^@/, '') + ' ' + (btn.query || '');
+        if (currentChatChannelId) chatDrafts[currentChatChannelId] = inp.value;
+        inp.focus();
+      } else alert('这个按钮是 inline 查询，tgweb 里不支持');
+      return;
+    }
+    if (btn.type === 'url' && btn.url) {   // 一般渲染成 <a> 了，这里兜底
+      if (isTmeUrl(btn.url)) openTmeLink(btn.url); else location.href = btn.url;
+      return;
+    }
   }
+  const key = channelId + ':' + msgId + ':' + row + ':' + col;
+  if (callbackInFlight.has(key)) return;   // 防连点：双击下一页/确认不发两次
+  callbackInFlight.add(key);
   const uname = channelId === currentChannelId ? currentChannelUsername : '';
   const searchSeqAtClick = chatSearchSeq;
   try{
     const d = await api('/api/callback',{method:'POST', body:JSON.stringify({channel_id: channelId, msg_id: msgId, row, col, username: uname || null})});
+    if (d.alert) alert(d.alert);   // alert 和 url 同时回来都处理，不吞 alert
+    if (d.timeout) alert('机器人没响应，再试一次');
     if (d.url) {
       if (!/^https?:\/\//.test(d.url)) alert('这个链接不是 http/https，已拦截：' + d.url);
       // 机器人回调回来的链接也都在本页打开：t.me 走 openTmeLink，在 tgweb 里打开；
@@ -2371,7 +2787,6 @@ async function clickInlineBtn(channelId, msgId, row, col){
       else if (isTmeUrl(d.url)) openTmeLink(d.url);
       else location.href = d.url;
     }
-    else if (d.alert) alert(d.alert);
     // 机器人点完按钮一般会改原消息或发新消息（比如下一页），等一下再刷新聊天就能看到
     setTimeout(()=>{
       // 这 800ms 里切了频道或开始了新搜索，就别清搜索状态、别重载别人的聊天页
@@ -2383,7 +2798,8 @@ async function clickInlineBtn(channelId, msgId, row, col){
       chatOldestId = 0; chatHasMore = false;
       loadChatPage(false);
     }, 800);
-  }catch(e){ alert(e.message); }
+  }catch(e){ alert(e.message); maybeShowUnblock(e.message); }
+  finally{ callbackInFlight.delete(key); }
 }
 // ---------- 加密流（Service Worker 本地解密）----------
 // 播放链路：<video src=/media/...> 由 Service Worker 拦住，真正上网的是 /api/blob 的加密帧，
@@ -2938,7 +3354,7 @@ refreshStatus();
 // ===== 收藏视频（2.5.6）：播放器里点“☆ 收藏”，把视频的 t.me 链接和标题存到服务器；
 // 顶栏“⭐ 收藏”打开列表，可直接播放、打开原消息、复制链接、取消收藏。
 var favs = [], favCur = null, favPrev = null;
-function favLink(c, m, u){ return u ? `https://t.me/${u}/${m}` : `https://t.me/c/${c}/${m}`; }
+function favLink(c, m, u, ty){ if (u) return `https://t.me/${u}/${m}`; if (ty === 'chat') return ''; return `https://t.me/c/${c}/${m}`; }   // 基本群没有 t.me/c 链接，拼了必挂
 function favTitleOf(m){
   const el = document.querySelector(`.chat-msg[data-msg-id="${m}"]`);
   if (el) return el.textContent.trim().replace(/\s+/g,' ').slice(0,80);
@@ -2972,8 +3388,8 @@ function favRender(){
   if (!favs.length) { box.innerHTML = '<div class="muted">还没有收藏。播放视频时点下面的“☆ 收藏”。</div>'; return; }
   box.innerHTML = favs.map((f,i)=>`<div class="fav-item"><div class="t">${esc(f.t || ('视频 #' + f.m))}</div>
     <div class="muted" style="font-size:12px">${esc(f.ct || '')}${f.at ? ' · ' + new Date(f.at*1000).toLocaleString() : ''}</div>
-    <div class="l">${esc(f.l)}</div>
-    <button onclick="favPlay(${i})">▶ 播放</button><button onclick="favOpen(${i})">打开原消息</button><button onclick="favCopy(${i})">复制链接</button><button onclick="favDel(${i})">取消收藏</button></div>`).join('');
+    <div class="l">${f.l ? esc(f.l) : '基本群没有公开链接，只能在这里播放'}</div>
+    <button onclick="favPlay(${i})">▶ 播放</button>${f.l ? `<button onclick="favOpen(${i})">打开原消息</button><button onclick="favCopy(${i})">复制链接</button>` : ''}<button onclick="favDel(${i})">取消收藏</button></div>`).join('');
 }
 async function showFavs(){
   document.getElementById('favModal').classList.remove('hidden');
@@ -2987,9 +3403,9 @@ function favPlay(i){
   // 不动全局频道状态：username/标题通过参数传，关播放器后页面还是原来那个频道
   playVideo(f.c, f.m, f.u || '', f.ct || '');
 }
-function favOpen(i){ const f = favs[i]; if (!f) return; hideFavs(); if (currentChannelId) pushNavStack(); openTmeLink(f.l); }
+function favOpen(i){ const f = favs[i]; if (!f || !f.l) return; hideFavs(); if (currentChannelId) pushNavStack(); openTmeLink(f.l); }
 function favCopy(i){
-  const f = favs[i]; if (!f) return;
+  const f = favs[i]; if (!f || !f.l) return;
   const done = ()=>alert('已复制：' + f.l);
   if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(f.l).then(done, ()=>prompt('复制链接', f.l));
   else prompt('复制链接', f.l);
@@ -3005,7 +3421,7 @@ async function favDel(i){
     const uname = usernameOverride !== undefined ? (usernameOverride || '') : (channelId === currentChannelId ? currentChannelUsername : '');
     favCur = {c: Number(channelId), m: Number(msgId), u: uname,
       ct: titleOverride !== undefined ? (titleOverride || '') : (channelId === currentChannelId ? currentChannelTitle : ''),
-      t: favTitleOf(msgId), l: favLink(channelId, msgId, uname)};
+      t: favTitleOf(msgId), l: favLink(channelId, msgId, uname, chatTypes[channelId])};
     favUpdateBtn();
     favLoad().then(favUpdateBtn);   // 每次打开都刷收藏状态，不用旧的
     return _play.apply(this, arguments);
