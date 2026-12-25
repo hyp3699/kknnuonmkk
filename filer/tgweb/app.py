@@ -1639,7 +1639,7 @@ def _video_info(msg, entity=None):
             filename = a.file_name
     # 标题优先级：说明文字 > 文件名 > 空（前端再用日期兜底，不再显示“无标题”）
     # 很多频道视频本身就没有说明文字，之前只取说明文字，所以看起来“没有名字”
-    caption = (msg.text or "").strip()
+    caption = (msg.raw_text or "").strip()
     title = caption[:120] if caption else (filename[:120] if filename else None)
     replies_obj = getattr(msg, "replies", None)
     replies_count = 0
@@ -2125,7 +2125,7 @@ def _message_info(msg, entity=None):
             has_comments = False
     extra, media_text = _media_extra(msg)
     action_text = _action_text(msg, sender_name) if kind == "service" else None
-    text = (msg.text or "")[:2000]
+    text = (msg.raw_text or "")[:2000]
     if not text:
         text = (action_text or media_text or "")[:2000]
     # 转发来源：from_name 是隐藏账号时的名字，from_id 是来源 peer（名字只查缓存不发网络）
@@ -2154,7 +2154,7 @@ def _message_info(msg, entity=None):
             "has_comments": has_comments,
             "kind": kind,
             "text": text,
-            "text_truncated": len(msg.text or "") > 2000,
+            "text_truncated": len(msg.raw_text or "") > 2000,
             "entities": _msg_entities(msg),
             "date": msg.date.isoformat() if msg.date else None,
             "edit_date": msg.edit_date.isoformat() if getattr(msg, "edit_date", None) else None,

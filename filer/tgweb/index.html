@@ -557,7 +557,7 @@ async function invitePreviewJoin(url){
     }catch(e){ /* 已加入但打开失败就走下面确认流程 */ }
   }
   const title = (pv && pv.title) || '这个频道/群组';
-  const people = pv && pv.participants ? '，' + fmtCount(pv.participants) + ' 人' : '';
+  const people = pv && pv.participants_count ? '，' + fmtCount(pv.participants_count) + ' 人' : '';
   const need = pv && pv.request_needed ? '\n加入需要管理员审批，提交后等通过。' : '';
   if (!confirm('加入「' + title + '」' + people + '？' + need)) return;
   try{
